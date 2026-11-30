@@ -1,0 +1,433 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { BackHandler, Keyboard, StyleSheet, View, useWindowDimensions } from 'react-native';
+import {
+  NavigationContainer,
+  StackActions,
+  createNavigationContainerRef,
+} from '@react-navigation/native';
+import { createNativeStackNavigator } from '@react-navigation/native-stack';
+import {
+  Button,
+  Dialog,
+  Drawer,
+  IconButton,
+  PaperProvider,
+  Portal,
+  Snackbar,
+  Text,
+} from 'react-native-paper';
+import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
+import { StatusBar } from 'expo-status-bar';
+
+import Workbench from './src/Workbench';
+import { SettingsScreen, HistoryScreen } from './src/SecondaryScreens';
+import { colors, materialIcon, navigationTheme, paperTheme } from './src/theme';
+import { executeAction } from './src/actions';
+import { planReply, type ModelConfig } from './src/engine';
+import {
+  loadConversations,
+  loadModelConfig,
+  saveConversations,
+  saveModelConfig,
+  type Conversation,
+  type StoredMessage,
+} from './src/storage';
+
+type Routes = { Workbench: undefined; History: undefined; Settings: undefined };
+const Stack = createNativeStackNavigator<Routes>();
+const nav = createNavigationContainerRef<Routes>();
+const titles = { Workbench: '个人助手', History: '对话记录', Settings: '模型设置' };
+const makeId = () => Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+
+function Header({
+  page,
+  onMenu,
+  onSettings,
+  ready,
+}: {
+  page: keyof Routes;
+  onMenu: () => void;
+  onSettings: () => void;
+  ready: boolean;
+}) {
+  const home = page === 'Workbench';
+  return (
+    <View style={styles.header}>
+      <View style={styles.headerSide}>
+        <IconButton
+          icon={materialIcon(home ? 'menu' : 'arrow-back')}
+          iconColor={colors.body}
+          accessibilityLabel={home ? '打开菜单' : '返回'}
+          disabled={home && !ready}
+          onPress={home ? onMenu : () => nav.goBack()}
+        />
+      </View>
+      <Text variant="titleLarge" accessibilityRole="header" style={styles.headerTitle}>
+        {titles[page]}
+      </Text>
+      <View style={styles.headerSide}>
+        {home && (
+          <IconButton
+            icon={materialIcon('person-outline')}
+            iconColor="#305C87"
+            containerColor="#DBE8F6"
+            size={21}
+            accessibilityLabel="模型设置"
+            disabled={!ready}
+            style={styles.profile}
+            onPress={onSettings}
+          />
+        )}
+      </View>
+    </View>
+  );
+}
+
+function Shell() {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [chats, setChats] = useState<Conversation[]>([]);
+  const chatsRef = useRef<Conversation[]>([]);
+  const [config, setConfig] = useState<ModelConfig | null>(null);
+  const [ready, setReady] = useState(false);
+  const [active, setActive] = useState<string | null>(null);
+  const activeRef = useRef<string | null>(null);
+  const historyReadable = useRef(false);
+  const [newVersion, setNewVersion] = useState(0);
+  const [error, setError] = useState('');
+  const requests = useRef(new Map<string, AbortController>());
+  const locked = useRef(new Set<string>());
+  const [, rerender] = useState(0);
+  useEffect(() => {
+    let live = true;
+    Promise.allSettled([loadConversations(), loadModelConfig()]).then(([history, profile]) => {
+      if (!live) return;
+      if (history.status === 'fulfilled') {
+        historyReadable.current = true;
+        chatsRef.current = history.value;
+        setChats(history.value);
+      }
+      if (profile.status === 'fulfilled') setConfig(profile.value);
+      if (history.status === 'rejected') {
+        setError('未能读取对话记录，新对话将暂存在本次会话中。');
+      } else if (profile.status === 'rejected') {
+        setError('未能读取模型配置，当前使用本地模式。');
+      }
+      setReady(true);
+    });
+    return () => {
+      live = false;
+      for (const ctrl of requests.current.values()) ctrl.abort();
+    };
+  }, []);
+  const mutate = useCallback((fn: (old: Conversation[]) => Conversation[]) => {
+    const next = fn(chatsRef.current);
+    chatsRef.current = next;
+    setChats(next);
+    if (historyReadable.current) {
+      void saveConversations(next).catch(() => setError('本次更改未能保存到设备。'));
+    }
+  }, []);
+  function selectChat(id: string | null) {
+    activeRef.current = id;
+    setActive(id);
+  }
+  function go(page: keyof Routes) {
+    Keyboard.dismiss();
+    setMenuOpen(false);
+    if (!nav.isReady() || nav.getCurrentRoute()?.name === page) return;
+    if (page === 'Workbench') nav.dispatch(StackActions.popToTop());
+    else nav.navigate(page);
+  }
+  function newChat() {
+    selectChat(null);
+    setNewVersion((v) => v + 1);
+    go('Workbench');
+  }
+  function openChat(id: string) {
+    selectChat(id);
+    go('Workbench');
+  }
+  useEffect(() => {
+    const listener = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (menuOpen) {
+        setMenuOpen(false);
+        return true;
+      }
+      if (nav.getCurrentRoute()?.name === 'Workbench' && activeRef.current) {
+        selectChat(null);
+        return true;
+      }
+      return false;
+    });
+    return () => listener.remove();
+  }, [menuOpen]);
+  const chat = chats.find((v) => v.id === active);
+  const updateChat = (id: string, fn: (v: Conversation) => Conversation) =>
+    mutate((old) => old.map((v) => (v.id === id ? fn(v) : v)));
+  const append = (id: string, msg: StoredMessage) =>
+    updateChat(id, (v) => ({ ...v, updatedAt: Date.now(), messages: [...v.messages, msg] }));
+  async function send(value: string) {
+    const prompt = value.trim();
+    if (!ready || !prompt) return;
+    const current = chatsRef.current.find((item) => item.id === activeRef.current);
+    const id = current?.id ?? makeId();
+    if (requests.current.has(id)) return;
+    const ctrl = new AbortController();
+    requests.current.set(id, ctrl);
+    rerender((v) => v + 1);
+    const input: StoredMessage = { role: 'user', id: makeId(), text: prompt };
+    const cancelling = /^(?:取消|算了|不用了|停止|cancel)[。！!]?$/i.test(prompt);
+    const previous = (current?.messages || []).map((m) =>
+      cancelling && m.actionStatus === 'pending' && !locked.current.has(m.id)
+        ? { ...m, actionStatus: 'cancelled' as const }
+        : m,
+    );
+    const messages = [...previous, input];
+    const updated: Conversation = {
+      id,
+      title: current?.title || Array.from(prompt).slice(0, 34).join(''),
+      updatedAt: Date.now(),
+      messages,
+    };
+    mutate((old) => [updated, ...old.filter((v) => v.id !== id)]);
+    selectChat(id);
+    try {
+      const result =
+        cancelling && previous.some((m, i) => m.actionStatus !== current?.messages[i].actionStatus)
+          ? { text: '已取消这段对话中待确认的操作。' }
+          : await planReply(
+              messages.map((m) => ({
+                role: m.role,
+                content:
+                  config && m.action
+                    ? m.text +
+                      '\n手机操作记录 ' +
+                      JSON.stringify({ action: m.action, status: m.actionStatus })
+                    : m.text,
+              })),
+              config,
+              ctrl.signal,
+            );
+      if (!ctrl.signal.aborted)
+        append(id, {
+          id: makeId(),
+          role: 'assistant',
+          text: result.text,
+          ...(result.action ? { action: result.action, actionStatus: 'pending' as const } : {}),
+        });
+    } catch (e) {
+      if (!ctrl.signal.aborted)
+        append(id, {
+          id: makeId(),
+          role: 'assistant',
+          text: e instanceof Error ? e.message : '请求失败，请重试。',
+        });
+    } finally {
+      if (requests.current.get(id) === ctrl) requests.current.delete(id);
+      rerender((v) => v + 1);
+    }
+  }
+  function stop() {
+    if (!chat) return;
+    const ctrl = requests.current.get(chat.id);
+    if (!ctrl) return;
+    ctrl.abort();
+    requests.current.delete(chat.id);
+    append(chat.id, { role: 'assistant', id: makeId(), text: '已停止生成。' });
+    rerender((v) => v + 1);
+  }
+  function remove(id: string) {
+    requests.current.get(id)?.abort();
+    requests.current.delete(id);
+    if (activeRef.current === id) selectChat(null);
+    mutate((old) => old.filter((v) => v.id !== id));
+  }
+  async function confirm(msg: StoredMessage) {
+    if (
+      !chat ||
+      !msg.action ||
+      locked.current.has(msg.id) ||
+      chatsRef.current.find((v) => v.id === chat.id)?.messages.find((m) => m.id === msg.id)
+        ?.actionStatus !== 'pending'
+    )
+      return;
+    const id = chat.id;
+    locked.current.add(msg.id);
+    rerender((v) => v + 1);
+    try {
+      const result = await executeAction(msg.action);
+      if (result.status === 'opened') {
+        updateChat(id, (v) => ({
+          ...v,
+          updatedAt: Date.now(),
+          messages: [
+            ...v.messages.map((m) => (m.id === msg.id ? { ...m, actionStatus: 'done' as const } : m)),
+            { role: 'assistant', id: makeId(), text: result.message },
+          ],
+        }));
+      } else {
+        setError(result.message);
+      }
+    } finally {
+      locked.current.delete(msg.id);
+      rerender((v) => v + 1);
+    }
+  }
+  function cancel(msg: StoredMessage) {
+    if (!chat || locked.current.has(msg.id)) return;
+    updateChat(chat.id, (v) => ({
+      ...v,
+      updatedAt: Date.now(),
+      messages: v.messages.map((m) =>
+        m.id === msg.id && m.actionStatus === 'pending' ? { ...m, actionStatus: 'cancelled' } : m,
+      ),
+    }));
+  }
+  const sorted = [...chats].sort((a, b) => b.updatedAt - a.updatedAt);
+  return (
+    <>
+      <NavigationContainer ref={nav} theme={navigationTheme} documentTitle={{ enabled: false }}>
+        <Stack.Navigator
+          initialRouteName="Workbench"
+          screenOptions={({ route }) => ({
+            contentStyle: { backgroundColor: colors.surface },
+            header: () => (
+              <Header
+                page={route.name}
+                ready={ready}
+                onMenu={() => {
+                  Keyboard.dismiss();
+                  setMenuOpen(true);
+                }}
+                onSettings={() => go('Settings')}
+              />
+            ),
+          })}
+        >
+          <Stack.Screen name="Workbench">
+            {() => (
+              <Workbench
+                chat={chat}
+                config={config}
+                ready={ready}
+                newVersion={newVersion}
+                working={!!active && requests.current.has(active)}
+                actionBusy={locked.current}
+                onSend={send}
+                onStop={stop}
+                onConfirm={confirm}
+                onCancel={cancel}
+                onSettings={() => go('Settings')}
+              />
+            )}
+          </Stack.Screen>
+          <Stack.Screen name="History">
+            {() => (
+              <HistoryScreen
+                conversations={sorted}
+                onOpen={openChat}
+                onDelete={remove}
+                onNew={newChat}
+              />
+            )}
+          </Stack.Screen>
+          <Stack.Screen name="Settings">
+            {() => (
+              <SettingsScreen
+                config={config}
+                onSave={async (next) => {
+                  await saveModelConfig(next);
+                  setConfig(next);
+                }}
+              />
+            )}
+          </Stack.Screen>
+        </Stack.Navigator>
+      </NavigationContainer>
+      <Portal>
+        <Dialog visible={menuOpen} onDismiss={() => setMenuOpen(false)} style={styles.menu}>
+          <Dialog.Title>个人助手</Dialog.Title>
+          <Dialog.Content style={styles.menuContent}>
+            <Drawer.Item
+              label="新对话"
+              accessibilityLabel="新对话"
+              icon={materialIcon('edit-note')}
+              onPress={newChat}
+            />
+            <Drawer.Item
+              label="对话记录"
+              accessibilityLabel="对话记录"
+              icon={materialIcon('history')}
+              onPress={() => go('History')}
+            />
+            <Drawer.Item
+              label="模型设置"
+              accessibilityLabel="打开模型设置"
+              icon={materialIcon('tune')}
+              onPress={() => go('Settings')}
+            />
+          </Dialog.Content>
+          <Dialog.Actions>
+            <Button onPress={() => setMenuOpen(false)}>关闭</Button>
+          </Dialog.Actions>
+        </Dialog>
+      </Portal>
+      <Snackbar
+        visible={!!error}
+        onDismiss={() => setError('')}
+        duration={6500}
+        action={{ label: '关闭', onPress: () => setError('') }}
+      >
+        {error}
+      </Snackbar>
+    </>
+  );
+}
+
+export default function App() {
+  const { width } = useWindowDimensions();
+  return (
+    <SafeAreaProvider>
+      <SafeAreaView style={styles.safe} edges={['top', 'bottom', 'left', 'right']}>
+        <StatusBar style="dark" />
+        <View style={[styles.frame, width > 580 && styles.wideFrame]}>
+          <PaperProvider theme={paperTheme}>
+            <Shell />
+          </PaperProvider>
+        </View>
+      </SafeAreaView>
+    </SafeAreaProvider>
+  );
+}
+
+const styles = StyleSheet.create({
+  safe: { flex: 1, backgroundColor: colors.surface },
+  frame: { flex: 1, width: '100%', alignSelf: 'center', backgroundColor: colors.surface },
+  wideFrame: {
+    maxWidth: 640,
+    marginVertical: 12,
+    borderRadius: 22,
+    borderWidth: 1,
+    borderColor: colors.line,
+    overflow: 'hidden',
+  },
+  header: {
+    height: 64,
+    paddingHorizontal: 8,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: colors.surface,
+  },
+  headerSide: { width: 48, alignItems: 'center', justifyContent: 'center' },
+  headerTitle: { color: colors.body, fontSize: 21, fontWeight: '400' },
+  profile: { width: 36, height: 36, borderRadius: 18 },
+  menu: {
+    maxWidth: 380,
+    width: '88%',
+    alignSelf: 'center',
+    marginHorizontal: 0,
+    backgroundColor: '#F1F5FC',
+  },
+  menuContent: { paddingHorizontal: 8 },
+});

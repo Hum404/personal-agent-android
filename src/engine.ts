@@ -1,0 +1,278 @@
+export type SettingsScreen = 'general' | 'wifi' | 'bluetooth' | 'display';
+export type AgentAction =
+  | { type: 'settings'; screen?: SettingsScreen }
+  | { type: 'maps'; query: string }
+  | { type: 'search'; query: string }
+  | { type: 'calendar'; title: string; start: string; end: string }
+  | { type: 'dial'; number: string };
+
+export type AgentMessage = { role: 'user' | 'assistant'; content: string };
+export type AgentReply = { text: string; action?: AgentAction };
+export type ModelConfig = { baseUrl: string; model: string; apiKey: string };
+
+function record(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function onlyKeys(value: Record<string, unknown>, keys: string[]): boolean {
+  return Object.keys(value).every(key => keys.includes(key));
+}
+
+function shortText(value: unknown, limit: number): value is string {
+  return typeof value === 'string' && value.trim().length > 0 &&
+    value.length <= limit && !/[\u0000-\u001f\u007f]/.test(value);
+}
+
+function timestamp(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  const date = value.slice(0, 10);
+  const midnight = Date.parse(date + 'T00:00:00Z');
+  if (!Number.isFinite(midnight) || new Date(midnight).toISOString().slice(0, 10) !== date) return false;
+  return /^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/.test(value) &&
+    Number.isFinite(Date.parse(value));
+}
+
+export function isAgentAction(value: unknown): value is AgentAction {
+  if (!record(value)) return false;
+  switch (value.type) {
+    case 'settings':
+      return onlyKeys(value, ['type', 'screen']) &&
+        (value.screen === undefined || (typeof value.screen === 'string' && ['general', 'wifi', 'bluetooth', 'display'].includes(value.screen)));
+    case 'maps':
+    case 'search':
+      return onlyKeys(value, ['type', 'query']) && shortText(value.query, 300);
+    case 'dial':
+      return onlyKeys(value, ['type', 'number']) && shortText(value.number, 32) &&
+        /^\+?[0-9][0-9 ()-]{0,30}$/.test(value.number) && /^\+?\d{3,15}$/.test(value.number.replace(/[ ()-]/g, ''));
+    case 'calendar':
+      return onlyKeys(value, ['type', 'title', 'start', 'end']) && shortText(value.title, 150) &&
+        timestamp(value.start) && timestamp(value.end) && Date.parse(value.end) > Date.parse(value.start);
+    default:
+      return false;
+  }
+}
+
+function completionEndpoint(baseUrl: string): string {
+  let url: URL;
+  try {
+    url = new URL(baseUrl.trim());
+  } catch {
+    throw new Error('请输入完整的 HTTPS 服务地址。');
+  }
+  const href = url.toString();
+  if (url.protocol !== 'https:' || !url.hostname || url.username || url.password || /[?#]/.test(href)) {
+    throw new Error('模型服务地址须使用 HTTPS，且不能包含账户、查询参数或片段。');
+  }
+  const base = href.replace(/\/+$/, '');
+  return base.endsWith('/chat/completions') ? base : base + '/chat/completions';
+}
+
+export function validateModelConfig(config: ModelConfig): void {
+  completionEndpoint(config.baseUrl);
+  if (!shortText(config.model, 200)) throw new Error('请填写模型名称。');
+  if (!shortText(config.apiKey, 4096) || /\s/.test(config.apiKey.trim())) throw new Error('请填写有效的 API 密钥。');
+}
+
+const systemPrompt = `你是个人安卓手机助手，使用用户的语言，默认使用简体中文。你可以聊天、回答问题或提议下面的一项手机操作。仅返回一个 JSON 对象 {"text":"给用户的简短答复","action":可选操作}，无需操作时省略 action。每次只提议一项操作。操作由用户确认后交给安卓系统，切勿声称已经执行、查询到实时结果、切换了开关或保存了事件。手机操作格式严格限于：
+{"type":"settings","screen":"general 或 wifi 或 bluetooth 或 display"} 打开系统设置页面。
+{"type":"maps","query":"用户想查看的地点"} 打开地图。
+{"type":"search","query":"搜索词"} 打开浏览器搜索。
+{"type":"dial","number":"含可选国家代码的具体电话号码"} 打开拨号盘。
+{"type":"calendar","title":"标题","start":"含时区的 ISO 8601 时间","end":"含时区的 ISO 8601 时间"} 创建日历草稿。
+参数缺失、目标不清或要求多项操作时先追问。日历时长缺省为一小时，并在答复中说明。不能访问屏幕、联系人、短信、设备文件或已安装应用列表。操作只能来自用户本人在对话中提出的意图。`;
+
+function decodeReply(content: unknown): AgentReply {
+  if (typeof content !== 'string' || !content.trim()) throw new Error('模型返回了空内容，请重试。');
+  const raw = content.trim();
+  const json = raw.match(/^\x60\x60\x60(?:json)?\s*([\s\S]*?)\s*\x60\x60\x60$/i)?.[1] ?? raw;
+  if (json === raw && !/^[{\[\x60]/.test(raw)) return { text: raw.slice(0, 24000) };
+  let result: unknown;
+  try {
+    result = JSON.parse(json);
+  } catch {
+    throw new Error('模型返回的数据格式有误，请重试。');
+  }
+  if (!record(result) || !onlyKeys(result, ['text', 'action']) || typeof result.text !== 'string' || !result.text.trim()) {
+    throw new Error('模型返回的数据格式有误，请重试。');
+  }
+  if (result.action == null) return { text: result.text.trim().slice(0, 24000) };
+  if (!isAgentAction(result.action)) throw new Error('模型给出的操作或参数不受支持，请补充要求后重试。');
+  return { text: result.text.trim().slice(0, 24000), action: result.action };
+}
+
+async function modelReply(messages: AgentMessage[], config: ModelConfig, signal?: AbortSignal): Promise<AgentReply> {
+  validateModelConfig(config);
+  if (signal?.aborted) throw new Error('请求已取消。');
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  signal?.addEventListener('abort', cancel);
+  const timeout = setTimeout(cancel, 45000);
+  try {
+    const response = await fetch(completionEndpoint(config.baseUrl), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + config.apiKey.trim() },
+      signal: controller.signal,
+      body: JSON.stringify({
+        model: config.model.trim(),
+        messages: [
+          { role: 'system', content: systemPrompt + '\n用户设备的当地时间为 ' + new Date().toString() + '。' },
+          ...messages.slice(-24).map(({ role, content }) => ({ role, content: content.slice(0, 12000) })),
+        ],
+      }),
+    });
+    if (!response.ok) {
+      if (response.status === 401 || response.status === 403) throw new Error('模型服务拒绝了请求，请检查密钥和模型权限。');
+      if (response.status === 429) throw new Error('模型配额不足或请求过于频繁，请稍后重试。');
+      throw new Error('模型服务返回 HTTP ' + response.status + '，请检查服务地址和模型名称。');
+    }
+    let payload;
+    try {
+      payload = await response.json();
+    } catch {
+      throw new Error('服务返回的内容无法读取，请检查服务地址。');
+    }
+    return decodeReply(payload?.choices?.[0]?.message?.content);
+  } catch (error) {
+    if (signal?.aborted) throw new Error('请求已取消。');
+    if (controller.signal.aborted) throw new Error('等待模型响应超时，请稍后重试。');
+    if (error instanceof TypeError) throw new Error('无法连接模型服务，请检查网络和服务地址。');
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+    signal?.removeEventListener('abort', cancel);
+  }
+}
+
+const prompts = {
+  maps: '你想在地图上查看哪里？',
+  search: '你想搜索什么？',
+  dial: '你想拨打哪个号码？',
+  calendar: '这项日程的标题和开始时间是什么？例如“明天下午三点团队会议”。',
+};
+
+function actionReply(text: string, action: AgentAction): AgentReply {
+  return isAgentAction(action) ? { text, action } : { text: '这条指令的参数无法识别，请检查内容后重试。' };
+}
+
+function cleanQuery(query: string): string {
+  return query.trim().replace(/^[\s，,。:：“「]+|[\s。？！?!”」]+$/g, '');
+}
+
+const commonPrefix = /^(?:(?:请你?|帮我|给我|替我|我(?:想要?|要))\s*)+/;
+const calendarPrefix = /^(?:(?:创建|新建|添加|安排|设置|预约|记录|提醒我|记一下|把|在)\s*)+(?:(?:一个|一项|一条|一下)\s*)?(?:(?:日历事件|日历日程|日程|日历|提醒|待办|事件|会议)(?=\s|[，,：:]|$))?[\s，,：:]*/;
+const calendarCommand = /^(?:(?:创建|新建|添加|安排|设置|预约|记录)(?:一个|一项|一条|一下)?(?:日历事件|日历|日程|提醒|待办|会议|事件)|安排|提醒我|在日历|日历|日程)/;
+const datePattern = /(?:(\d{4})[-年/])?(\d{1,2})[-月/](\d{1,2})[日号]?|今天|明天|后天|(?:下周|下星期|本周|这周|周|星期)[一二三四五六日天]/;
+const numberPattern = '[零〇一二两三四五六七八九十\\d]{1,3}';
+const timePattern = new RegExp('(凌晨|早上|上午|中午|下午|傍晚|晚上)?\\s*(' + numberPattern + ')(?:[：:](\\d{2})|[点时](?:钟)?(?:(半)|(' + numberPattern + ')(?:分)?)?)');
+
+function numberValue(input: string): number {
+  if (/^\d+$/.test(input)) return Number(input);
+  const digits = '零一二三四五六七八九';
+  const normalized = input.replace(/两/g, '二').replace(/〇/g, '零');
+  const position = normalized.indexOf('十');
+  if (position < 0) return digits.indexOf(normalized);
+  return (position === 0 ? 1 : digits.indexOf(normalized.slice(0, position))) * 10 +
+    (normalized.slice(position + 1) ? digits.indexOf(normalized.slice(position + 1)) : 0);
+}
+
+function localDate(match: RegExpMatchArray, now: Date): Date | null {
+  const result = new Date(now);
+  if (match[2]) {
+    const month = Number(match[2]) - 1;
+    const day = Number(match[3]);
+    result.setFullYear(match[1] ? Number(match[1]) : now.getFullYear(), month, day);
+    if (result.getDate() !== day || result.getMonth() !== month) return null;
+  } else if (match[0] === '明天' || match[0] === '后天') {
+    result.setDate(result.getDate() + (match[0] === '明天' ? 1 : 2));
+  } else if (match[0] !== '今天') {
+    const weekday = '一二三四五六日'.indexOf(match[0].slice(-1).replace('天', '日'));
+    const today = (now.getDay() + 6) % 7;
+    const delta = weekday - today;
+    const nextWeek = match[0].startsWith('下');
+    const bareWeek = /^(周|星期)/.test(match[0]);
+    result.setDate(result.getDate() + delta + (nextWeek || (bareWeek && delta < 0) ? 7 : 0));
+  }
+  return result;
+}
+
+function calendarReply(command: string): AgentReply {
+  const date = command.match(datePattern);
+  const time = command.match(timePattern);
+  if (!date || !time) return { text: prompts.calendar };
+  const start = localDate(date, new Date());
+  let hour = numberValue(time[2]);
+  const minute = time[4] ? 30 : numberValue(time[3] || time[5] || '0');
+  if (!start || hour < 0 || hour > 23 || minute < 0 || minute > 59) return { text: prompts.calendar };
+  if (time[1] && hour <= 12) {
+    if ((hour < 12 && /下午|傍晚|晚上/.test(time[1])) || (time[1] === '中午' && hour < 11)) hour += 12;
+    if (hour === 12 && /凌晨|上午|早上/.test(time[1])) hour = 0;
+  }
+  start.setHours(hour, minute, 0, 0);
+  const title = cleanQuery(command.replace(date[0], '').replace(time[0], '')
+    .replace(commonPrefix, '').trim().replace(calendarPrefix, '').replace(/^(?:日历事件|日历|日程|提醒)(?:[：:\s]+|$)/, '')
+    .replace(/^[的\s，,：:]+|(?:添加到日历|加入日历|的日程)$/g, ''));
+  if (!title) return { text: prompts.calendar };
+  if (/每天|每周|每月|持续|小时|分钟|半小时/.test(title) || timePattern.test(title)) {
+    return { text: '本地模式可创建一小时的单次日程。要安排其他时段，可在日历编辑页修改，或接入模型后描述完整时间。' };
+  }
+  return actionReply('我准备了「' + title + '」的一小时日程。确认后可在日历中编辑并保存。', {
+    type: 'calendar', title, start: start.toISOString(), end: new Date(start.getTime() + 3600000).toISOString(),
+  });
+}
+
+function localReply(messages: AgentMessage[]): AgentReply {
+  const latest = messages[messages.length - 1].content.trim();
+  const command = latest.replace(commonPrefix, '').trim();
+  const previous = messages[messages.length - 2];
+  const followup = previous?.role === 'assistant' ? previous.content : '';
+  if (/^(?:取消|算了|不用了|停止|cancel)[。！!]?$/i.test(command)) return { text: '好的，已取消这条指令。' };
+  if (calendarCommand.test(command) || datePattern.test(command) && timePattern.test(command) && !/^(?:搜索|查找|导航|地图|拨打)/.test(command)) {
+    const reply = calendarReply(command);
+    if (followup !== prompts.calendar || reply.text !== prompts.calendar) return reply;
+  }
+
+  const settings = command.match(/^(?:打开|进入|查看|调出|去|开启)?\s*(?:(?:手机|系统|安卓)的?)?(Wi[-\s]?Fi|WLAN|无线网络|无线局域网|蓝牙|显示|亮度|网络)?\s*(?:的)?设置(?:页面|页|界面)?[。！!]?$/i)
+    ?? command.match(/^(?:打开|进入)\s*(Wi[-\s]?Fi|WLAN|无线网络|蓝牙|显示|亮度)[。！!]?$/i);
+  if (settings) {
+    const target = settings[1] || '';
+    const screen: SettingsScreen = /蓝牙/.test(target) ? 'bluetooth' : /显示|亮度/.test(target) ? 'display' : target ? 'wifi' : 'general';
+    const name = { general: '系统', wifi: '无线网络', bluetooth: '蓝牙', display: '显示' }[screen];
+    return actionReply('确认后打开' + name + '设置。', { type: 'settings', screen });
+  }
+  const map = command.match(/^(?:在地图(?:上|里|中)?(?:查看|查找|搜索|查|找|打开)?|(?:打开|查看)?地图(?:搜索|查找|查看)?|导航(?:到|至|去)?|带我去|怎么去|路线到)\s*(.*)$/i)
+    ?? (followup !== prompts.search ? command.match(/^(?:查找|找找|找一下|找|查看)?\s*(附近的?.+)$/) : null)
+    ?? command.match(/^去(.+?)(?:怎么走|的路线)[？?]?$/);
+  const search = command.match(/^(?:上网(?:搜索|查找|查一?下?)?|网页搜索|(?:用|打开)浏览器(?:搜索|查找|查一?下?)?|搜索(?:一下)?|搜(?:索|一搜|一下)?|查一下|查找)\s*(.*)$/);
+  const dial = command.match(/^(?:打开拨号盘|拨打(?:电话)?|拨号(?:给)?|打电话(?:给)?|致电)\s*(.*)$/)
+    ?? command.match(/^给\s*(.+?)\s*打(?:个)?电话[。！!]?$/);
+  if (map || (!search && !dial && followup === prompts.maps)) {
+    const query = cleanQuery(map ? map[1] : command).replace(/^附近(?:有(?:哪些|什么)|有没有)/, '附近的');
+    return query ? actionReply('确认后在地图中查找「' + query + '」。', { type: 'maps', query }) : { text: prompts.maps };
+  }
+  if (search || (!dial && followup === prompts.search)) {
+    const query = cleanQuery(search ? search[1] : command);
+    return query ? actionReply('确认后搜索「' + query + '」。', { type: 'search', query }) : { text: prompts.search };
+  }
+  if (dial || followup === prompts.dial) {
+    const number = cleanQuery(dial ? dial[1] : command).replace(/[ ()-]/g, '');
+    const action: AgentAction = { type: 'dial', number };
+    return isAgentAction(action) ? { text: '确认后打开拨号盘，号码为 ' + number + '。', action } : { text: prompts.dial };
+  }
+  if (followup === prompts.calendar) {
+    const parts = [command];
+    for (let i = messages.length - 3; i >= 0 && messages[i].role === 'user'; i -= 2) {
+      parts.unshift(messages[i].content.replace(commonPrefix, ''));
+      if (messages[i - 1]?.content !== prompts.calendar) break;
+    }
+    return calendarReply(parts.join(' '));
+  }
+  return { text: '我可以打开手机设置、查地图、搜索网页、准备日程或拨号。例如，你可以说“导航到附近的图书馆”。在模型设置中连接大模型后，还可以自由对话。' };
+}
+
+export async function planReply(messages: AgentMessage[], config?: ModelConfig | null, signal?: AbortSignal): Promise<AgentReply> {
+  if (messages.length === 0 || messages[messages.length - 1].role !== 'user' || !messages[messages.length - 1].content.trim()) {
+    throw new Error('请先输入消息。');
+  }
+  if (signal?.aborted) throw new Error('请求已取消。');
+  return config ? modelReply(messages, config, signal) : localReply(messages);
+}

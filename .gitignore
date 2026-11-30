@@ -1,0 +1,12 @@
+node_modules/
+.expo/
+dist/
+android/
+ios/
+*.tsbuildinfo
+*.apk
+*.aab
+*.jks
+*.keystore
+.env
+.env.*
