@@ -243,7 +243,7 @@ export default function Workbench(p: Props) {
             onChangeText={setDraft}
             editable={p.ready}
             maxLength={4000}
-            placeholder="问问个人助手"
+            placeholder="问问 Ada"
             placeholderTextColor={c.muted}
             multiline
             onFocus={() => setFocused(true)}

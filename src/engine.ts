@@ -52,7 +52,7 @@ export function isAgentAction(value: unknown): value is AgentAction {
   }
 }
 
-function completionEndpoint(baseUrl: string): string {
+export function modelServiceRoot(baseUrl: string): string {
   let url: URL;
   try {
     url = new URL(baseUrl.trim());
@@ -63,17 +63,21 @@ function completionEndpoint(baseUrl: string): string {
   if (url.protocol !== 'https:' || !url.hostname || url.username || url.password || /[?#]/.test(href)) {
     throw new Error('模型服务地址须使用 HTTPS，且不能包含账户、查询参数或片段。');
   }
-  const base = href.replace(/\/+$/, '');
-  return base.endsWith('/chat/completions') ? base : base + '/chat/completions';
+  const path = url.pathname.replace(/\/+$/, '').replace(/\/(?:chat\/completions|responses|models)$/, '');
+  return url.origin + path;
+}
+
+export function validateModelKey(apiKey: string): void {
+  if (!shortText(apiKey, 4096) || /\s/.test(apiKey.trim())) throw new Error('请填写有效的 API 密钥。');
 }
 
 export function validateModelConfig(config: ModelConfig): void {
-  completionEndpoint(config.baseUrl);
+  modelServiceRoot(config.baseUrl);
   if (!shortText(config.model, 200)) throw new Error('请填写模型名称。');
-  if (!shortText(config.apiKey, 4096) || /\s/.test(config.apiKey.trim())) throw new Error('请填写有效的 API 密钥。');
+  validateModelKey(config.apiKey);
 }
 
-const systemPrompt = `你是个人安卓手机助手，使用用户的语言，默认使用简体中文。你可以聊天、回答问题或提议下面的一项手机操作。仅返回一个 JSON 对象 {"text":"给用户的简短答复","action":可选操作}，无需操作时省略 action。每次只提议一项操作。操作由用户确认后交给安卓系统，切勿声称已经执行、查询到实时结果、切换了开关或保存了事件。手机操作格式严格限于：
+const systemPrompt = `你是 Ada，一款安卓手机助手，使用用户的语言，默认使用简体中文。你可以聊天、回答问题或提议下面的一项手机操作。仅返回一个 JSON 对象 {"text":"给用户的简短答复","action":可选操作}，无需操作时省略 action。每次只提议一项操作。操作由用户确认后交给安卓系统，切勿声称已经执行、查询到实时结果、切换了开关或保存了事件。手机操作格式严格限于：
 {"type":"settings","screen":"general 或 wifi 或 bluetooth 或 display"} 打开系统设置页面。
 {"type":"maps","query":"用户想查看的地点"} 打开地图。
 {"type":"search","query":"搜索词"} 打开浏览器搜索。
@@ -108,7 +112,7 @@ async function modelReply(messages: AgentMessage[], config: ModelConfig, signal?
   signal?.addEventListener('abort', cancel);
   const timeout = setTimeout(cancel, 45000);
   try {
-    const response = await fetch(completionEndpoint(config.baseUrl), {
+    const response = await fetch(modelServiceRoot(config.baseUrl) + '/chat/completions', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + config.apiKey.trim() },
       signal: controller.signal,
@@ -223,6 +227,9 @@ function calendarReply(command: string): AgentReply {
 function localReply(messages: AgentMessage[]): AgentReply {
   const latest = messages[messages.length - 1].content.trim();
   const command = latest.replace(commonPrefix, '').trim();
+  if (/^(?:你是谁|你叫什么(?:名字)?|你的名字(?:是什么)?)[？?。！!]*$/.test(command)) {
+    return { text: '我是 Ada。你可以让我打开手机设置、查地点或安排日程。' };
+  }
   const previous = messages[messages.length - 2];
   const followup = previous?.role === 'assistant' ? previous.content : '';
   if (/^(?:取消|算了|不用了|停止|cancel)[。！!]?$/i.test(command)) return { text: '好的，已取消这条指令。' };

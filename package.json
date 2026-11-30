@@ -1,6 +1,6 @@
 {
-  "name": "orbit-agent",
-  "version": "1.1.0",
+  "name": "ada-android",
+  "version": "1.2.0",
   "private": true,
   "main": "index.ts",
   "scripts": {

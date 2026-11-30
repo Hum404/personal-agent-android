@@ -1,9 +1,19 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { FlatList, Keyboard, Platform, ScrollView, StyleSheet, View } from 'react-native';
 import MaterialIcons from '@expo/vector-icons/MaterialIcons';
-import { Button, Divider, IconButton, Text, TextInput, TouchableRipple } from 'react-native-paper';
+import {
+  Button,
+  Chip,
+  Divider,
+  IconButton,
+  Text,
+  TextInput,
+  TouchableRipple,
+} from 'react-native-paper';
 
 import { validateModelConfig, type ModelConfig } from './engine';
+import { modelPresets } from './modelDiscovery';
+import ModelSelector from './ModelSelector';
 import type { Conversation } from './storage';
 import { colors, materialIcon } from './theme';
 
@@ -12,6 +22,15 @@ const success = '#146C2E';
 const errorInk = '#B3261E';
 const errorContainer = '#FCE8E6';
 const blankModel: ModelConfig = { baseUrl: '', model: '', apiKey: '' };
+
+function providerOrigin(baseUrl: string): string | null {
+  try {
+    const url = new URL(baseUrl.trim());
+    return url.protocol === 'https:' && url.hostname ? url.origin : null;
+  } catch {
+    return null;
+  }
+}
 
 export function SettingsScreen({
   config,
@@ -22,16 +41,30 @@ export function SettingsScreen({
 }) {
   const [draft, setDraft] = useState<ModelConfig>(config ?? blankModel);
   const [showKey, setShowKey] = useState(false);
+  const lastOrigin = useRef(providerOrigin(config?.baseUrl ?? ''));
   const [busy, setBusy] = useState<'save' | 'reset' | null>(null);
   const [notice, setNotice] = useState<{ text: string; error: boolean } | null>(null);
 
   useEffect(() => {
     setDraft(config ?? blankModel);
+    lastOrigin.current = providerOrigin(config?.baseUrl ?? '');
     setShowKey(false);
   }, [config]);
 
-  function edit(field: keyof ModelConfig, value: string) {
+  function edit(field: 'model' | 'apiKey', value: string) {
     setDraft((previous) => ({ ...previous, [field]: value }));
+    setNotice(null);
+  }
+
+  function editEndpoint(baseUrl: string) {
+    const nextOrigin = providerOrigin(baseUrl);
+    // Keep the last valid origin while the user is in the middle of typing a URL.
+    const changedProvider = nextOrigin && lastOrigin.current && nextOrigin !== lastOrigin.current;
+    if (nextOrigin) lastOrigin.current = nextOrigin;
+    setDraft((previous) =>
+      changedProvider ? { baseUrl, model: '', apiKey: '' } : { ...previous, baseUrl },
+    );
+    if (changedProvider) setShowKey(false);
     setNotice(null);
   }
 
@@ -57,7 +90,10 @@ export function SettingsScreen({
         error: false,
       });
     } catch (error) {
-      setNotice({ text: error instanceof Error ? error.message : '保存失败，请重试。', error: true });
+      setNotice({
+        text: error instanceof Error ? error.message : '保存失败，请重试。',
+        error: true,
+      });
     } finally {
       setBusy(null);
     }
@@ -85,7 +121,11 @@ export function SettingsScreen({
     >
       <View style={[styles.surface, styles.profile]}>
         <View style={styles.disc}>
-          <MaterialIcons name={config ? 'cloud-done' : 'smartphone'} size={23} color={colors.blue} />
+          <MaterialIcons
+            name={config ? 'cloud-done' : 'smartphone'}
+            size={23}
+            color={colors.blue}
+          />
         </View>
         <View style={styles.flex}>
           <Text variant="labelMedium" style={styles.muted}>
@@ -105,8 +145,29 @@ export function SettingsScreen({
             模型连接
           </Text>
           <Text variant="bodyMedium" style={styles.bodyText}>
-            填写兼容 OpenAI 的服务地址、模型名称和密钥。
+            选择服务商或填写兼容 OpenAI 的地址。请选择支持对话的模型，也可手动输入模型 ID。
           </Text>
+        </View>
+        <View style={styles.presets}>
+          {modelPresets.map((preset) => {
+            const selected = providerOrigin(draft.baseUrl) === providerOrigin(preset.baseUrl);
+            return (
+              <Chip
+                key={preset.baseUrl}
+                mode="flat"
+                selected={selected}
+                showSelectedCheck={false}
+                disabled={!!busy}
+                accessibilityLabel={`服务商 ${preset.name}`}
+                accessibilityState={{ selected, disabled: !!busy }}
+                onPress={() => editEndpoint(preset.baseUrl)}
+                style={[styles.presetChip, selected && styles.selectedPreset]}
+                textStyle={{ color: selected ? colors.blue : colors.body }}
+              >
+                {preset.name}
+              </Chip>
+            );
+          })}
         </View>
         <TextInput
           {...inputProps}
@@ -115,15 +176,7 @@ export function SettingsScreen({
           value={draft.baseUrl}
           placeholder="https://api.openai.com/v1"
           keyboardType="url"
-          onChangeText={(text) => edit('baseUrl', text)}
-        />
-        <TextInput
-          {...inputProps}
-          label="模型名称"
-          accessibilityLabel="模型名称"
-          value={draft.model}
-          placeholder="服务商提供的模型 ID"
-          onChangeText={(text) => edit('model', text)}
+          onChangeText={editEndpoint}
         />
         <TextInput
           {...inputProps}
@@ -152,6 +205,13 @@ export function SettingsScreen({
               : '密钥保存在此设备的系统安全存储中。'}
           </Text>
         </View>
+        <ModelSelector
+          baseUrl={draft.baseUrl}
+          apiKey={draft.apiKey}
+          value={draft.model}
+          disabled={!!busy}
+          onChange={(value) => edit('model', value)}
+        />
         {notice && (
           <View
             accessibilityLiveRegion="polite"
@@ -368,6 +428,9 @@ const styles = StyleSheet.create({
   muted: { color: colors.muted },
   form: { gap: 13 },
   intro: { gap: 4 },
+  presets: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: 6 },
+  presetChip: { borderRadius: 18, backgroundColor: colors.surface },
+  selectedPreset: { backgroundColor: colors.lightBlue },
   input: { backgroundColor: colors.white, fontSize: 16 },
   outline: { borderRadius: 8 },
   hintRow: { flexDirection: 'row', gap: 7, alignItems: 'flex-start', marginTop: -3 },

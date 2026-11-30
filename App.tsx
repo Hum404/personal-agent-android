@@ -36,7 +36,7 @@ import {
 type Routes = { Workbench: undefined; History: undefined; Settings: undefined };
 const Stack = createNativeStackNavigator<Routes>();
 const nav = createNavigationContainerRef<Routes>();
-const titles = { Workbench: '个人助手', History: '对话记录', Settings: '模型设置' };
+const titles = { Workbench: 'Ada', History: '对话记录', Settings: '模型设置' };
 const makeId = () => Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
 
 function Header({
@@ -346,7 +346,7 @@ function Shell() {
       </NavigationContainer>
       <Portal>
         <Dialog visible={menuOpen} onDismiss={() => setMenuOpen(false)} style={styles.menu}>
-          <Dialog.Title>个人助手</Dialog.Title>
+          <Dialog.Title>Ada</Dialog.Title>
           <Dialog.Content style={styles.menuContent}>
             <Drawer.Item
               label="新对话"
