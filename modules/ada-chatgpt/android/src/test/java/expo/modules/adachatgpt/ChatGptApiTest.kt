@@ -25,13 +25,13 @@ class ChatGptApiTest {
 
   private fun api(
     content: String,
-    type: String = "text/event-stream",
+    type: String? = "text/event-stream",
     status: Int = 200,
     onRequest: (Request) -> Unit = {}
   ): ChatGptApi = ChatGptApi(OkHttpClient.Builder().addInterceptor { chain ->
     onRequest(chain.request())
     Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
-      .code(status).message("Fixture").body(content.toResponseBody(type.toMediaType())).build()
+      .code(status).message("Fixture").body(content.toResponseBody(type?.toMediaType())).build()
   }.build())
 
   private fun reply(client: ChatGptApi): String = client.reply(token, "listed-model", "Ada instructions", messages, "req")
@@ -81,6 +81,72 @@ class ChatGptApiTest {
       """data: {"type":"response.completed","response":{"status":"incomplete"}}""" + "\n\n",
       """data: {"type":"response.completed","response":{"status":"completed","output":[]}}""" + "\n\n"
     )) assertThrows(IOException::class.java) { reply(api(delta + ending)) }
+  }
+
+  private val completedMessage = """{"object":"response","status":"completed","error":null,"output":[{"type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"已收到消息"}]}]}"""
+
+  @Test fun readsCompletedResponseObjectOrEventDespiteContentType() {
+    for (mime in listOf("application/json; charset=utf-8", "text/event-stream", "text/plain", null)) {
+      assertEquals("已收到消息", reply(api("\uFEFF  " + completedMessage, mime)))
+      val wrapped = JSONObject().put("type", "response.completed").put("response", JSONObject(completedMessage))
+      assertEquals("已收到消息", reply(api(wrapped.toString(), mime)))
+    }
+  }
+
+  @Test fun recognizesActualSseBeforeMisleadingHeaderWithoutReplaying() {
+    val stream = "\uFEFF: keepalive\r\n\r\nid: 1\r\nevent: response.completed\r\n" +
+      "data: " + JSONObject().put("type", "response.completed").put("response", JSONObject(completedMessage)) + "\r\n\r\n"
+    for (mime in listOf(null, "application/json", "application/octet-stream", "text/plain")) {
+      var calls = 0
+      assertEquals("已收到消息", reply(api(stream, mime) { calls++ }))
+      assertEquals(1, calls)
+    }
+  }
+
+  @Test fun completeJsonNeedsResponsesObjectWithCompletedAssistantText() {
+    val payload = JSONObject(completedMessage)
+    val wrongRole = JSONObject(completedMessage).apply { getJSONArray("output").getJSONObject(0).put("role", "user") }
+    val unfinishedItem = JSONObject(completedMessage).apply { getJSONArray("output").getJSONObject(0).put("status", "incomplete") }
+    val refusal = JSONObject(completedMessage).apply {
+      getJSONArray("output").getJSONObject(0).getJSONArray("content").getJSONObject(0).put("type", "refusal")
+    }
+    val objectText = JSONObject(completedMessage).apply {
+      getJSONArray("output").getJSONObject(0).getJSONArray("content").getJSONObject(0).put("text", JSONObject().put("action", "dial"))
+    }
+    for (raw in listOf(
+      """{"text":"arbitrary","action":{"type":"settings"}}""",
+      JSONObject(completedMessage).put("status", "in_progress").toString(),
+      JSONObject(completedMessage).put("incomplete_details", JSONObject().put("reason", "max_output_tokens")).toString(),
+      JSONObject(completedMessage).put("error", JSONObject().put("code", "error")).toString(),
+      JSONObject(completedMessage).put("output", org.json.JSONArray()).toString(),
+      wrongRole.toString(), unfinishedItem.toString(), refusal.toString(), objectText.toString(),
+      payload.toString() + " appended text"
+    )) assertThrows(IOException::class.java) { reply(api(raw, "application/json")) }
+  }
+
+  @Test fun reportsSafeMimeInsteadOfGatewayPageBodyOrSensitiveParameters() {
+    val bad = "<html>private gateway login details</html>"
+    val mime = "text/html; charset=utf-8; token=private-header-value"
+    val error = assertThrows(IOException::class.java) { reply(api(bad, mime)) }
+    assertTrue(error.message.orEmpty().contains("HTTP 200，text/html"))
+    assertFalse(error.message.orEmpty().contains("private"))
+    val unknown = assertThrows(IOException::class.java) { reply(api("ordinary reply", null)) }
+    assertTrue(unknown.message.orEmpty().contains("类型未知"))
+  }
+
+  @Test fun probingAnUnknownStreamDoesNotConsumeAnUnboundedLine() {
+    val data = ":" + "a".repeat(2100) + "\n" +
+      "data: " + JSONObject().put("type","response.completed").put("response", JSONObject(completedMessage)) + "\n\n"
+    // A mislabeled body must identify itself within the bounded prefix; declared SSE may start with a long comment.
+    assertThrows(IOException::class.java) { reply(api(data, "text/plain")) }
+    assertEquals("已收到消息", reply(api(data)))
+  }
+
+  @Test fun surfacesMachineReadablePlanErrorsInJsonAndStreamEnvelopes() {
+    val scope = """{"type":"error","error":{"code":"chatpass_v2_scope_not_authorized","message":"private"}}"""
+    val limit = """{"type":"response.failed","response":{"status":"failed","error":{"code":"subscription_sharing_usage_limit_exceeded"}}}"""
+    assertTrue(assertThrows(IOException::class.java) { reply(api(scope, "application/json")) }.message.orEmpty().contains("授权"))
+    assertTrue(assertThrows(IOException::class.java) { reply(api(limit, "application/json")) }.message.orEmpty().contains("用量限制"))
   }
 
   @Test fun checksPlanHttpStatusWithoutPrintingCredentialsOrResponseBody() {

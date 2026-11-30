@@ -1,5 +1,6 @@
 package expo.modules.adachatgpt
 
+import java.io.EOFException
 import java.io.IOException
 import java.io.InterruptedIOException
 import java.util.concurrent.TimeUnit
@@ -10,9 +11,12 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.ResponseBody
+import okio.BufferedSource
+import okio.ByteString.Companion.encodeUtf8
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
+import org.json.JSONTokener
 
 class ChatGptApiException(
   val statusCode: Int,
@@ -40,7 +44,7 @@ class ChatGptApi internal constructor(private val client: OkHttpClient) {
     val request = requestFor("https://api.openai.com/v1/models", accessToken)
       .header("Accept", "application/json")
       .build()
-    return execute(Any(), request, isCancelled) { body ->
+    return execute(Any(), request, isCancelled) { _, body ->
       val source = body.source()
       if (source.request(MAX_CATALOG_BYTES + 1)) throw IOException("ChatGPT 模型目录过大。")
       val models = JSONObject(source.readUtf8()).getJSONArray("models")
@@ -103,7 +107,7 @@ class ChatGptApi internal constructor(private val client: OkHttpClient) {
     id: Any,
     request: Request,
     isCancelled: () -> Boolean,
-    parse: (ResponseBody) -> T
+    parse: (Response, ResponseBody) -> T
   ): T {
     val call = client.newCall(request)
     if (request.method == "GET") call.timeout().timeout(30, TimeUnit.SECONDS)
@@ -116,7 +120,7 @@ class ChatGptApi internal constructor(private val client: OkHttpClient) {
       return call.execute().use { response ->
         if (!response.isSuccessful) throw httpError(response)
         val body = response.body ?: throw IOException("ChatGPT 没有返回数据。")
-        val result = parse(body)
+        val result = parse(response, body)
         if (call.isCanceled() || isCancelled()) throw IOException("请求已取消。")
         result
       }
@@ -166,14 +170,84 @@ class ChatGptApi internal constructor(private val client: OkHttpClient) {
     else -> null
   }
 
-  // SSE dispatches data at a blank line, and multiple data fields form one JSON event.
-  private fun completedText(body: ResponseBody): String {
-    if (body.contentType()?.subtype != "event-stream") throw IOException("ChatGPT 未返回流式响应。")
+  // Some gateways change the MIME header while forwarding OpenAI's original response body.
+  // Use a bounded prefix to select a decoder; only completed Responses output may reach Ada.
+  private fun completedText(response: Response, body: ResponseBody): String {
     val source = body.source()
+    if (source.rangeEquals(0, BOM)) source.skip(BOM.size.toLong())
+    val mime = body.contentType()
+    val declaredStream = mime?.type == "text" && mime.subtype == "event-stream"
+    return when (bodyKind(source, declaredStream)) {
+      BodyKind.EVENTS -> readEvents(source)
+      BodyKind.JSON -> {
+        if (source.request(MAX_EVENT_BYTES + 1)) throw IOException("ChatGPT 返回的数据过大。")
+        val document = JSONTokener(source.readUtf8())
+        val json = document.nextValue() as? JSONObject ?: throw unexpectedBody(response, body)
+        if (document.nextClean() != '\u0000') throw unexpectedBody(response, body)
+        when {
+          json.opt("object") == "response" -> finalText(json)
+          json.opt("type") == "response.completed" -> finalText(json.getJSONObject("response"))
+          !json.isNull("error") || json.opt("type") in setOf("error", "response.failed") -> throw streamError(json)
+          json.opt("type") == "response.incomplete" -> throw IOException("ChatGPT 的回复未完成，请重试。")
+          else -> throw unexpectedBody(response, body)
+        }
+      }
+      BodyKind.UNKNOWN -> throw unexpectedBody(response, body)
+    }
+  }
+
+  private enum class BodyKind { JSON, EVENTS, UNKNOWN }
+
+  private fun bodyKind(source: BufferedSource, declaredStream: Boolean): BodyKind {
+    val probe = source.peek()
+    var remaining = 2048L
+    while (remaining > 0 && probe.request(1)) {
+      when (probe.buffer[0].toInt().toChar()) {
+        '{' -> return BodyKind.JSON
+        ' ', '\t', '\n', '\r' -> {
+          probe.skip(1)
+          remaining--
+        }
+        else -> {
+          if (probe.rangeEquals(0, DATA_PREFIX) || probe.rangeEquals(0, EVENT_PREFIX)) return BodyKind.EVENTS
+          val metadata = probe.buffer[0].toInt().toChar() == ':' ||
+            probe.rangeEquals(0, ID_PREFIX) || probe.rangeEquals(0, RETRY_PREFIX)
+          if (!metadata) return BodyKind.UNKNOWN
+          if (declaredStream) return BodyKind.EVENTS
+          val end = probe.indexOf(10, 0, remaining)
+          if (end < 0) return BodyKind.UNKNOWN
+          probe.skip(end + 1)
+          remaining -= end + 1
+        }
+      }
+    }
+    return BodyKind.UNKNOWN
+  }
+
+  private fun unexpectedBody(response: Response, body: ResponseBody): IOException {
+    val mime = body.contentType()?.let { it.type + "/" + it.subtype }
+      ?.takeIf { it.matches(Regex("[a-z0-9][a-z0-9.+-]{0,23}/[a-z0-9][a-z0-9.+-]{0,47}")) }
+      ?: "类型未知"
+    return IOException("ChatGPT 返回了无法识别的响应（HTTP ${response.code}，$mime）。请检查网络或代理设置后重试。")
+  }
+
+  private fun streamError(json: JSONObject): IOException {
+    val detail = json.optJSONObject("response")?.optJSONObject("error") ?: json.optJSONObject("error")
+    val code = (detail?.opt("code") ?: json.opt("code")) as? String
+    return IOException(planErrorMessage(code) ?: "ChatGPT 未能完成本次回复，请重试。")
+  }
+
+  // SSE dispatches data at a blank line, and multiple data fields form one JSON event.
+  private fun readEvents(source: BufferedSource): String {
     val data = StringBuilder()
     val deltas = StringBuilder()
     while (!source.exhausted()) {
-      val line = source.readUtf8LineStrict(MAX_EVENT_BYTES)
+      val line = try {
+        source.readUtf8LineStrict(MAX_EVENT_BYTES)
+      } catch (_: EOFException) {
+        // Okio's own exception includes a preview of the line; keep conversation content private.
+        throw IOException("ChatGPT 流式数据行不完整或过大，请重试。")
+      }
       if (line.startsWith("data:")) {
         if (data.isNotEmpty()) data.append('\n')
         data.append(line.substring(5).removePrefix(" "))
@@ -187,40 +261,40 @@ class ChatGptApi internal constructor(private val client: OkHttpClient) {
       val event = JSONObject(raw)
       when (event.getString("type")) {
         "response.output_text.delta" -> {
-          deltas.append(event.getString("delta"))
+          val text = event.opt("delta") as? String ?: throw IOException("ChatGPT 返回的文本片段格式无效。")
+          deltas.append(text)
           if (deltas.length > MAX_TEXT_LENGTH) throw IOException("ChatGPT 的回复过长。")
         }
         "response.refusal.delta", "response.refusal.done" -> throw IOException("ChatGPT 无法完成这项请求。")
-        "response.failed", "error" -> {
-          val error = event.optJSONObject("response")?.optJSONObject("error") ?: event.optJSONObject("error")
-          val code = error?.optString("code") ?: event.optString("code")
-          throw IOException(planErrorMessage(code) ?: "ChatGPT 未能完成本次回复，请重试。")
-        }
+        "response.failed", "error" -> throw streamError(event)
         "response.incomplete" -> throw IOException("ChatGPT 的回复未完成，请重试。")
-        "response.completed" -> {
-          val response = event.getJSONObject("response")
-          if (response.optString("status") != "completed" || !response.isNull("error")) {
-            throw IOException("ChatGPT 的回复未完成，请重试。")
-          }
-          val text = if (response.has("output")) outputText(response.getJSONArray("output")) else deltas.toString()
-          if (text.isBlank()) throw IOException("ChatGPT 没有返回文本。")
-          if (text.length > MAX_TEXT_LENGTH) throw IOException("ChatGPT 的回复过长。")
-          return text
-        }
+        "response.completed" -> return finalText(event.getJSONObject("response"), deltas)
       }
     }
     throw IOException("连接在 ChatGPT 回复完成前中断，请重试。")
+  }
+
+  private fun finalText(response: JSONObject, deltas: CharSequence = ""): String {
+    if (!response.isNull("error")) throw streamError(response)
+    if (response.opt("status") != "completed" || !response.isNull("incomplete_details")) {
+      throw IOException("ChatGPT 的回复未完成，请重试。")
+    }
+    val text = if (response.has("output")) outputText(response.getJSONArray("output")) else deltas.toString()
+    if (text.isBlank()) throw IOException("ChatGPT 没有返回文本。")
+    if (text.length > MAX_TEXT_LENGTH) throw IOException("ChatGPT 的回复过长。")
+    return text
   }
 
   private fun outputText(items: JSONArray): String = buildString {
     for (index in 0 until items.length()) {
       val item = items.getJSONObject(index)
       if (item.optString("type") != "message" || item.optString("role") != "assistant") continue
+      if (item.has("status") && item.opt("status") != "completed") throw IOException("ChatGPT 的回复未完成，请重试。")
       val parts = item.getJSONArray("content")
       for (partIndex in 0 until parts.length()) {
         val part = parts.getJSONObject(partIndex)
         when (part.optString("type")) {
-          "output_text" -> append(part.getString("text"))
+          "output_text" -> append(part.opt("text") as? String ?: throw IOException("ChatGPT 返回的文本格式无效。"))
           "refusal" -> throw IOException("ChatGPT 无法完成这项请求。")
         }
       }
@@ -228,6 +302,11 @@ class ChatGptApi internal constructor(private val client: OkHttpClient) {
   }
 
   private companion object {
+    val BOM = "\uFEFF".encodeUtf8()
+    val DATA_PREFIX = "data:".encodeUtf8()
+    val EVENT_PREFIX = "event:".encodeUtf8()
+    val ID_PREFIX = "id:".encodeUtf8()
+    val RETRY_PREFIX = "retry:".encodeUtf8()
     const val MAX_CATALOG_BYTES = 12L * 1024 * 1024
     const val MAX_EVENT_BYTES = 4L * 1024 * 1024
     const val MAX_TEXT_LENGTH = 256 * 1024

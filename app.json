@@ -2,7 +2,7 @@
   "expo": {
     "name": "Ada",
     "slug": "orbit-agent",
-    "version": "1.3.0",
+    "version": "1.3.1",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "backgroundColor": "#EFF3F7",
@@ -10,7 +10,7 @@
     "newArchEnabled": false,
     "android": {
       "package": "dev.orbit.personalagent",
-      "versionCode": 4,
+      "versionCode": 5,
       "allowBackup": false,
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
