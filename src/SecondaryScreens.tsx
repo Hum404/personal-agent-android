@@ -14,6 +14,7 @@ import {
 import { validateModelConfig, type ModelConfig } from './engine';
 import { modelPresets } from './modelDiscovery';
 import ModelSelector from './ModelSelector';
+import ChatGptSettings, { type ChatGptSubscription } from './ChatGptSettings';
 import type { Conversation } from './storage';
 import { colors, materialIcon } from './theme';
 
@@ -34,13 +35,20 @@ function providerOrigin(baseUrl: string): string | null {
 
 export function SettingsScreen({
   config,
+  apiEnabled,
   onSave,
+  subscription,
 }: {
   config: ModelConfig | null;
+  apiEnabled: boolean;
+  subscription: ChatGptSubscription;
   onSave: (config: ModelConfig | null) => Promise<void>;
 }) {
   const [draft, setDraft] = useState<ModelConfig>(config ?? blankModel);
   const [showKey, setShowKey] = useState(false);
+  const [subscriptionBusy, setSubscriptionBusy] = useState(false);
+  const currentApi = apiEnabled ? config : null;
+  const activePlan = subscription.supported ? subscription.activeModel : null;
   const lastOrigin = useRef(providerOrigin(config?.baseUrl ?? ''));
   const [busy, setBusy] = useState<'save' | 'reset' | null>(null);
   const [notice, setNotice] = useState<{ text: string; error: boolean } | null>(null);
@@ -69,7 +77,7 @@ export function SettingsScreen({
   }
 
   async function commit(reset: boolean) {
-    if (busy) return;
+    if (busy || subscriptionBusy) return;
     Keyboard.dismiss();
     setBusy(reset ? 'reset' : 'save');
     setNotice(null);
@@ -105,7 +113,7 @@ export function SettingsScreen({
     autoCorrect: false,
     autoComplete: 'off',
     importantForAutofill: 'no',
-    disabled: !!busy,
+    disabled: !!busy || subscriptionBusy,
     textColor: colors.ink,
     activeOutlineColor: colors.blue,
     outlineColor: outline,
@@ -122,7 +130,7 @@ export function SettingsScreen({
       <View style={[styles.surface, styles.profile]}>
         <View style={styles.disc}>
           <MaterialIcons
-            name={config ? 'cloud-done' : 'smartphone'}
+            name={currentApi || activePlan ? 'cloud-done' : 'smartphone'}
             size={23}
             color={colors.blue}
           />
@@ -132,17 +140,29 @@ export function SettingsScreen({
             当前模式
           </Text>
           <Text variant="titleLarge" style={styles.mode} numberOfLines={2}>
-            {config?.model || '本地指令'}
+            {activePlan ? `ChatGPT · ${activePlan}` : currentApi?.model || '本地指令'}
           </Text>
           <Text variant="bodyMedium" style={styles.bodyText}>
-            {config ? '消息会随当前对话内容发送到你设置的服务。' : '常用手机指令会在此设备上解析。'}
+            {activePlan
+              ? '此模型的请求使用已授权的 ChatGPT 套餐。'
+              : currentApi
+                ? '消息会随当前对话内容发送到你设置的服务。'
+                : '常用手机指令会在此设备上解析。'}
           </Text>
         </View>
       </View>
+      {subscription.supported && (
+        <ChatGptSettings
+          subscription={subscription}
+          fallbackLabel="本地指令"
+          disabled={!!busy}
+          onBusyChange={setSubscriptionBusy}
+        />
+      )}
       <View style={[styles.surface, styles.form]}>
         <View style={styles.intro}>
           <Text accessibilityRole="header" variant="titleLarge" style={styles.mode}>
-            模型连接
+            API 模型连接
           </Text>
           <Text variant="bodyMedium" style={styles.bodyText}>
             选择服务商或填写兼容 OpenAI 的地址。请选择支持对话的模型，也可手动输入模型 ID。
@@ -157,9 +177,9 @@ export function SettingsScreen({
                 mode="flat"
                 selected={selected}
                 showSelectedCheck={false}
-                disabled={!!busy}
+                disabled={!!busy || subscriptionBusy}
                 accessibilityLabel={`服务商 ${preset.name}`}
-                accessibilityState={{ selected, disabled: !!busy }}
+                accessibilityState={{ selected, disabled: !!busy || subscriptionBusy }}
                 onPress={() => editEndpoint(preset.baseUrl)}
                 style={[styles.presetChip, selected && styles.selectedPreset]}
                 textStyle={{ color: selected ? colors.blue : colors.body }}
@@ -178,6 +198,12 @@ export function SettingsScreen({
           keyboardType="url"
           onChangeText={editEndpoint}
         />
+        {draft.baseUrl.trim().replace(/\/+$/, '') === 'https://api.anthropic.com/v1' && (
+          <Text variant="bodySmall" style={styles.muted}>
+            使用 Claude Console 组织的 API 密钥。已领取的 API 额度按组织账单抵扣，Claude.ai
+            聊天额度另外计算。
+          </Text>
+        )}
         <TextInput
           {...inputProps}
           label="API 密钥"
@@ -191,7 +217,7 @@ export function SettingsScreen({
               icon={materialIcon(showKey ? 'visibility-off' : 'visibility')}
               accessibilityLabel={showKey ? '隐藏密钥' : '显示密钥'}
               color={colors.muted}
-              disabled={!!busy}
+              disabled={!!busy || subscriptionBusy}
               forceTextInputFocus={false}
               onPress={() => setShowKey((value) => !value)}
             />
@@ -209,7 +235,7 @@ export function SettingsScreen({
           baseUrl={draft.baseUrl}
           apiKey={draft.apiKey}
           value={draft.model}
-          disabled={!!busy}
+          disabled={!!busy || subscriptionBusy}
           onChange={(value) => edit('model', value)}
         />
         {notice && (
@@ -237,18 +263,18 @@ export function SettingsScreen({
             textColor={colors.white}
             icon={materialIcon('check')}
             accessibilityLabel="保存配置"
-            disabled={!!busy}
+            disabled={!!busy || subscriptionBusy}
             loading={busy === 'save'}
             contentStyle={styles.touchTarget}
             onPress={() => void commit(false)}
           >
             保存配置
           </Button>
-          {config && (
+          {(config || activePlan) && (
             <Button
               textColor={colors.blue}
               accessibilityLabel="移除配置并切换至本地"
-              disabled={!!busy}
+              disabled={!!busy || subscriptionBusy}
               loading={busy === 'reset'}
               contentStyle={styles.touchTarget}
               onPress={() => void commit(true)}

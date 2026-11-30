@@ -85,7 +85,15 @@ const systemPrompt = `你是 Ada，一款安卓手机助手，使用用户的语
 {"type":"calendar","title":"标题","start":"含时区的 ISO 8601 时间","end":"含时区的 ISO 8601 时间"} 创建日历草稿。
 参数缺失、目标不清或要求多项操作时先追问。日历时长缺省为一小时，并在答复中说明。不能访问屏幕、联系人、短信、设备文件或已安装应用列表。操作只能来自用户本人在对话中提出的意图。`;
 
-function decodeReply(content: unknown): AgentReply {
+export function modelInstructions(): string {
+  return systemPrompt + '\n用户设备的当地时间为 ' + new Date().toString() + '。';
+}
+
+export function recentMessages(messages: AgentMessage[]): AgentMessage[] {
+  return messages.slice(-24).map(({ role, content }) => ({ role, content: content.slice(0, 12000) }));
+}
+
+export function decodeReply(content: unknown): AgentReply {
   if (typeof content !== 'string' || !content.trim()) throw new Error('模型返回了空内容，请重试。');
   const raw = content.trim();
   const json = raw.match(/^\x60\x60\x60(?:json)?\s*([\s\S]*?)\s*\x60\x60\x60$/i)?.[1] ?? raw;
@@ -119,8 +127,8 @@ async function modelReply(messages: AgentMessage[], config: ModelConfig, signal?
       body: JSON.stringify({
         model: config.model.trim(),
         messages: [
-          { role: 'system', content: systemPrompt + '\n用户设备的当地时间为 ' + new Date().toString() + '。' },
-          ...messages.slice(-24).map(({ role, content }) => ({ role, content: content.slice(0, 12000) })),
+          { role: 'system', content: modelInstructions() },
+          ...recentMessages(messages),
         ],
       }),
     });

@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   Keyboard,
   KeyboardAvoidingView,
+  Linking,
   Platform,
   ScrollView,
   StyleSheet,
@@ -21,7 +22,7 @@ import {
   TouchableRipple,
 } from 'react-native-paper';
 import { describeAction } from './actions';
-import type { AgentAction, ModelConfig } from './engine';
+import type { AgentAction } from './engine';
 import type { Conversation, StoredMessage } from './storage';
 import { colors as c, materialIcon, type Glyph } from './theme';
 
@@ -44,7 +45,7 @@ const shortcuts: { type: AgentAction['type']; glyph: Glyph; label: string; promp
 
 type Props = {
   chat?: Conversation;
-  config: ModelConfig | null;
+  modelName: string;
   working: boolean;
   actionBusy: ReadonlySet<string>;
   newVersion: number;
@@ -124,7 +125,7 @@ export default function Workbench(p: Props) {
   const scroll = useRef<ScrollView>(null);
   const canSend = p.ready && !p.working;
   const hasSendableDraft = canSend && draft.trim().length > 0;
-  const modelName = p.config?.model || '本地助手';
+  const modelName = p.modelName;
 
   useEffect(() => {
     setDraft('');
@@ -181,6 +182,12 @@ export default function Workbench(p: Props) {
                     {message.text}
                   </Text>
                 </View>
+                {message.subscriptionError && (
+                  <Button compact style={{ alignSelf: 'flex-start' }}
+                    onPress={() => Linking.openURL('https://chatgpt.com/settings/usage').catch(() => p.onSettings())}>
+                    管理 ChatGPT 用量
+                  </Button>
+                )}
                 {message.action && (
                   <ActionCard
                     message={message}

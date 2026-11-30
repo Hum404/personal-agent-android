@@ -2,14 +2,16 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
 import { Platform } from 'react-native';
 
-import { isAgentAction, validateModelConfig } from './engine';
-import type { AgentAction, ModelConfig } from './engine';
+import { isAgentAction } from './engine';
+import { localPreferences, readModelPreferences, type ModelPreferences } from './modelPreferences';
+import type { AgentAction } from './engine';
 
 export type StoredMessage = {
   id: string;
   role: 'user' | 'assistant';
   text: string;
   action?: AgentAction;
+  subscriptionError?: boolean;
   actionStatus?: 'pending' | 'done' | 'cancelled';
 };
 
@@ -22,7 +24,7 @@ export type Conversation = {
 
 const conversationKey = 'personal-agent.conversations.v1';
 const modelKey = 'personal-agent.model.v1';
-let webModel: ModelConfig | null = null;
+let webModel = localPreferences;
 
 // A failed operation must not prevent later reads or saves for the same key.
 function storageQueue() {
@@ -54,6 +56,7 @@ function readMessage(value: unknown): StoredMessage | null {
     return null;
   }
   const message: StoredMessage = { id: value.id, role: value.role, text: value.text };
+  if (value.role === 'assistant' && value.subscriptionError === true) message.subscriptionError = true;
   if (value.role === 'assistant' && isAgentAction(value.action)) {
     message.action = value.action;
     const status = value.actionStatus;
@@ -103,41 +106,20 @@ export function saveConversations(conversations: Conversation[]): Promise<void> 
   return queueConversation(() => AsyncStorage.setItem(conversationKey, snapshot));
 }
 
-export function loadModelConfig(): Promise<ModelConfig | null> {
+export function loadModelPreferences(): Promise<ModelPreferences> {
   return queueModel(async () => {
-    if (Platform.OS === 'web') return webModel && { ...webModel };
+    if (Platform.OS === 'web') return webModel;
     const snapshot = await SecureStore.getItemAsync(modelKey);
-    if (snapshot === null) return null;
-    try {
-      const value: unknown = JSON.parse(snapshot);
-      if (
-        !isRecord(value) ||
-        typeof value.baseUrl !== 'string' ||
-        typeof value.model !== 'string' ||
-        typeof value.apiKey !== 'string'
-      ) {
-        return null;
-      }
-      const profile = { baseUrl: value.baseUrl, model: value.model, apiKey: value.apiKey };
-      validateModelConfig(profile);
-      return profile;
-    } catch {
-      return null;
-    }
+    return readModelPreferences(snapshot === null ? null : JSON.parse(snapshot));
   });
 }
 
-export async function saveModelConfig(config: ModelConfig | null): Promise<void> {
-  if (config !== null) validateModelConfig(config);
-  const profile = config && { baseUrl: config.baseUrl, model: config.model, apiKey: config.apiKey };
+export function saveModelPreferences(next: ModelPreferences): Promise<void> {
+  // Commit the selected route and saved API profile together, independently of native OAuth credentials.
+  const checked = readModelPreferences({ version: 2, ...next });
   return queueModel(async () => {
-    if (Platform.OS === 'web') {
-      webModel = profile;
-    } else if (profile === null) {
-      await SecureStore.deleteItemAsync(modelKey);
-    } else {
-      // Commit the endpoint and its credential together so a failed edit cannot mix profiles.
-      await SecureStore.setItemAsync(modelKey, JSON.stringify(profile));
-    }
+    if (Platform.OS === 'web') webModel = checked;
+    else if (!checked.api && !checked.subscription) await SecureStore.deleteItemAsync(modelKey);
+    else await SecureStore.setItemAsync(modelKey, JSON.stringify({ version: 2, ...checked }));
   });
 }

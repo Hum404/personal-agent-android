@@ -23,12 +23,16 @@ import Workbench from './src/Workbench';
 import { SettingsScreen, HistoryScreen } from './src/SecondaryScreens';
 import { colors, materialIcon, navigationTheme, paperTheme } from './src/theme';
 import { executeAction } from './src/actions';
-import { planReply, type ModelConfig } from './src/engine';
+import { planReply } from './src/engine';
+import { isClaudeEndpoint, planClaudeReply } from './src/claudeApi';
+import { localPreferences, type ModelPreferences } from './src/modelPreferences';
+import { chatGpt, supportsChatGpt } from './src/chatGpt';
+import { planSubscriptionReply } from './src/subscriptionReply';
 import {
   loadConversations,
-  loadModelConfig,
+  loadModelPreferences,
   saveConversations,
-  saveModelConfig,
+  saveModelPreferences,
   type Conversation,
   type StoredMessage,
 } from './src/storage';
@@ -87,7 +91,9 @@ function Shell() {
   const [menuOpen, setMenuOpen] = useState(false);
   const [chats, setChats] = useState<Conversation[]>([]);
   const chatsRef = useRef<Conversation[]>([]);
-  const [config, setConfig] = useState<ModelConfig | null>(null);
+  const [preferences, setPreferences] = useState<ModelPreferences>(localPreferences);
+  const { subscription } = preferences;
+  const config = preferences.apiPaused ? null : preferences.api;
   const [ready, setReady] = useState(false);
   const [active, setActive] = useState<string | null>(null);
   const activeRef = useRef<string | null>(null);
@@ -99,14 +105,14 @@ function Shell() {
   const [, rerender] = useState(0);
   useEffect(() => {
     let live = true;
-    Promise.allSettled([loadConversations(), loadModelConfig()]).then(([history, profile]) => {
+    Promise.allSettled([loadConversations(), loadModelPreferences()]).then(([history, profile]) => {
       if (!live) return;
       if (history.status === 'fulfilled') {
         historyReadable.current = true;
         chatsRef.current = history.value;
         setChats(history.value);
       }
-      if (profile.status === 'fulfilled') setConfig(profile.value);
+      if (profile.status === 'fulfilled') setPreferences(profile.value);
       if (history.status === 'rejected') {
         setError('未能读取对话记录，新对话将暂存在本次会话中。');
       } else if (profile.status === 'rejected') {
@@ -192,22 +198,28 @@ function Shell() {
     mutate((old) => [updated, ...old.filter((v) => v.id !== id)]);
     selectChat(id);
     try {
-      const result =
-        cancelling && previous.some((m, i) => m.actionStatus !== current?.messages[i].actionStatus)
-          ? { text: '已取消这段对话中待确认的操作。' }
-          : await planReply(
-              messages.map((m) => ({
-                role: m.role,
-                content:
-                  config && m.action
-                    ? m.text +
-                      '\n手机操作记录 ' +
-                      JSON.stringify({ action: m.action, status: m.actionStatus })
-                    : m.text,
-              })),
-              config,
-              ctrl.signal,
-            );
+      const history = messages.map((m) => ({
+        role: m.role,
+        content:
+          (config || subscription) && m.action
+            ? m.text + '\n手机操作记录 ' + JSON.stringify({ action: m.action, status: m.actionStatus })
+            : m.text,
+      }));
+      let result;
+      if (cancelling && previous.some((m, i) => m.actionStatus !== current?.messages[i].actionStatus)) {
+        result = { text: '已取消这段对话中待确认的操作。' };
+      } else if (subscription) {
+        result = await planSubscriptionReply(
+          history,
+          subscription.model,
+          chatGpt.forAccount(subscription.accountId),
+          ctrl.signal,
+        );
+      } else if (config && isClaudeEndpoint(config.baseUrl)) {
+        result = await planClaudeReply(history, config, ctrl.signal);
+      } else {
+        result = await planReply(history, config, ctrl.signal);
+      }
       if (!ctrl.signal.aborted)
         append(id, {
           id: makeId(),
@@ -221,6 +233,7 @@ function Shell() {
           id: makeId(),
           role: 'assistant',
           text: e instanceof Error ? e.message : '请求失败，请重试。',
+          ...(subscription ? { subscriptionError: true } : {}),
         });
     } finally {
       if (requests.current.get(id) === ctrl) requests.current.delete(id);
@@ -283,6 +296,16 @@ function Shell() {
       ),
     }));
   }
+  async function changePreferences(next: ModelPreferences) {
+    await saveModelPreferences(next);
+    setPreferences(next);
+  }
+  async function selectSubscription(model: string | null) {
+    if (!model) return changePreferences({ api: preferences.api, subscription: null, apiPaused: true });
+    const accountId = await chatGpt.getActiveAccountId();
+    if (!accountId || !(await chatGpt.getConnected())) throw new Error('请先完成 ChatGPT 订阅授权。');
+    await changePreferences({ api: preferences.api, subscription: { model, accountId } });
+  }
   const sorted = [...chats].sort((a, b) => b.updatedAt - a.updatedAt);
   return (
     <>
@@ -308,7 +331,9 @@ function Shell() {
             {() => (
               <Workbench
                 chat={chat}
-                config={config}
+                modelName={
+                  subscription ? 'ChatGPT 订阅 · ' + subscription.model : config?.model || '本地助手'
+                }
                 ready={ready}
                 newVersion={newVersion}
                 working={!!active && requests.current.has(active)}
@@ -334,10 +359,16 @@ function Shell() {
           <Stack.Screen name="Settings">
             {() => (
               <SettingsScreen
-                config={config}
+                config={preferences.api}
+                apiEnabled={!!config}
+                subscription={{
+                  supported: supportsChatGpt,
+                  activeModel: subscription?.model ?? null,
+                  activeAccountId: subscription?.accountId ?? null,
+                  onUse: selectSubscription,
+                }}
                 onSave={async (next) => {
-                  await saveModelConfig(next);
-                  setConfig(next);
+                  await changePreferences({ api: next, subscription: null });
                 }}
               />
             )}

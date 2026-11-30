@@ -1,3 +1,4 @@
+import { getClaudeModels, isClaudeEndpoint } from './claudeApi.ts';
 import { modelServiceRoot, validateModelKey, type ModelConfig } from './engine.ts';
 import {
   getCatalogProviderId,
@@ -6,6 +7,7 @@ import {
 } from './publicModelCatalog.ts';
 
 export const modelPresets = [
+  { name: 'Claude API', baseUrl: 'https://api.anthropic.com/v1' },
   { name: 'OpenAI', baseUrl: 'https://api.openai.com/v1' },
   { name: 'DeepSeek', baseUrl: 'https://api.deepseek.com' },
   { name: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1' },
@@ -64,6 +66,11 @@ export async function fetchProviderModels(
   if (key) validateModelKey(key);
   let providerError: string;
   try {
+    if (isClaudeEndpoint(connection.baseUrl)) {
+      const models = await getClaudeModels(key, signal);
+      if (models.length === 0) throw new Error('Claude API 没有返回模型 ID。');
+      return { models, source: 'provider' };
+    }
     const payload = await getJson(root + '/models', key, signal);
     const data = payload && typeof payload === 'object' && 'data' in payload ? payload.data : null;
     if (!Array.isArray(data)) throw new Error('服务商返回的列表缺少 data 数组。');
@@ -74,7 +81,7 @@ export async function fetchProviderModels(
     if (signal?.aborted) throw new Error('已取消获取模型。');
     providerError = error instanceof Error ? error.message : '未能获取服务商模型列表。';
   }
-  const provider = getCatalogProviderId(root);
+  const provider = isClaudeEndpoint(connection.baseUrl) ? 'anthropic' : getCatalogProviderId(root);
   if (provider) {
     const cached = publicLists.get(provider);
     let models: string[] = [];
