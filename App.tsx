@@ -27,8 +27,11 @@ import {
 } from './src/agentSkills';
 import DeviceTaskDialog from './src/DeviceTaskDialog';
 import { deviceControl, type DeviceApp } from './src/deviceControl';
-import PhoneGoalDialog from './src/PhoneGoalDialog';
-import { makeGoalModelPlanner, runPhoneGoal } from './src/phoneGoal';
+import { runChatAgent, makeChatAgentModel } from './src/chatAgent';
+import { phoneTurn, type PendingPhoneTurn, type PhoneDecision } from './src/chatPhoneTurn';
+import { TurnControls } from './src/TurnControls';
+import type { ChatTask, ChatTaskStep, ChatWorkspace } from './src/chatTaskTypes';
+import { makeGoalModelPlanner, type GoalResult } from './src/phoneGoal';
 import { resolvePhoneGoalRequest } from './src/phoneGoalIntent';
 import { CalendarSaveDialog } from './src/CalendarSaveDialog';
 import ChatWebPreview from './src/ChatWebPreview';
@@ -55,7 +58,31 @@ import {
 
 type Routes = { Workbench: undefined; History: undefined; Settings: undefined };
 type ActionTarget = { chatId: string; messageId: string };
-type GoalEditor = { initialGoal: string; app?: string; fromChat?: { id: string; prompt: string } };
+type PhoneWait = { pending: PendingPhoneTurn; answer: (decision: PhoneDecision) => void };
+type LiveTurn = { chatId: string; messageId: string; controller: AbortController; wait?: PhoneWait };
+type ResumePhone = { pending: PendingPhoneTurn; decision: PhoneDecision };
+const stopWords = /^(?:取消|算了|不用了|停止|停一下|停下|cancel|stop)[。！!]?$/i;
+const agreeWords = /^(?:可以|好|好的|开始|继续|确认|同意|允许|允许这次操作|可以继续|继续吧|yes|ok)[。！!]?$/i;
+
+function stopMessage(message: StoredMessage, reason: string): StoredMessage {
+  const task = message.task;
+  if (!task || (task.status !== 'running' && task.status !== 'awaiting')) return message;
+  return { ...message, text:reason, task:{...task,status:'stopped',pending:undefined,
+    steps:task.steps.map(s => s.status === 'running' ? {...s,status:'interrupted'} : s)} };
+}
+function historyForModel(messages: StoredMessage[]) {
+  return messages.filter(m => m.text || m.task).map(m => {
+    const lines = [m.text];
+    if (m.action) lines.push('手机操作记录 ' + JSON.stringify({action:m.action,status:m.actionStatus}));
+    if (m.task) {
+      const steps = m.task.steps.filter(s => s.summary).slice(-10)
+        .map(s => [s.name,s.status,s.summary]);
+      if (steps.length) lines.push('工具记录 ' + JSON.stringify(steps));
+      if (m.task.status === 'interrupted' || m.task.status === 'stopped' || m.task.status === 'failed') lines.push('任务状态 ' + m.task.status);
+    }
+    return {role:m.role,content:lines.filter(Boolean).join('\n')};
+  });
+}
 type Review = { action: null } | (ActionTarget & {
   action: Extract<AgentAction, { type: 'device' | 'calendar' | 'maps' | 'search' }>;
 });
@@ -128,8 +155,6 @@ function Shell({ reducedMotion }: { reducedMotion: boolean }) {
   const [newChatAgent, setNewChatAgent] = useState<AgentId>('ada');
   const [skillId, setSkillId] = useState<string | null>(null);
   const [review, setReview] = useState<Review | null>(null);
-  const [goalEditor, setGoalEditor] = useState<GoalEditor | null>(null);
-  const goalReceipt = useRef<ActionTarget | null>(null);
   const reviewRef = useRef<Review | null>(null);
   const [chats, setChats] = useState<Conversation[]>([]);
   const chatsRef = useRef<Conversation[]>([]);
@@ -142,7 +167,7 @@ function Shell({ reducedMotion }: { reducedMotion: boolean }) {
   const historyReadable = useRef(false);
   const [newVersion, setNewVersion] = useState(0);
   const [error, setError] = useState('');
-  const requests = useRef(new Map<string, AbortController>());
+  const requests = useRef(new Map<string, LiveTurn>());
   const locked = useRef(new Set<string>());
   const [, rerender] = useState(0);
   useEffect(() => {
@@ -167,7 +192,7 @@ function Shell({ reducedMotion }: { reducedMotion: boolean }) {
     });
     return () => {
       live = false;
-      for (const ctrl of requests.current.values()) ctrl.abort();
+      for (const turn of requests.current.values()) turn.controller.abort();
     };
   }, []);
   const applyChange = useCallback((fn: (old: Conversation[]) => Conversation[]) => {
@@ -206,7 +231,7 @@ function Shell({ reducedMotion }: { reducedMotion: boolean }) {
   }
   useEffect(() => {
     const listener = BackHandler.addEventListener('hardwareBackPress', () => {
-      if (reviewRef.current || studio || goalEditor) return false;
+      if (reviewRef.current || studio) return false;
       if (menuOpen) {
         setMenuOpen(false);
         return true;
@@ -218,7 +243,7 @@ function Shell({ reducedMotion }: { reducedMotion: boolean }) {
       return false;
     });
     return () => listener.remove();
-  }, [menuOpen, studio, goalEditor]);
+  }, [menuOpen, studio]);
   const chat = chats.find((v) => v.id === active);
   const agent = getAgent(chat ? chat.agentId : newChatAgent, library.agents);
   const skill = skillId ? getSkill(skillId, library.skills) ?? null : null;
@@ -227,47 +252,11 @@ function Shell({ reducedMotion }: { reducedMotion: boolean }) {
   const append = (id: string, msg: StoredMessage) =>
     updateChat(id, (v) => ({ ...v, updatedAt: Date.now(), messages: [...v.messages, msg] }));
 
-  function openPhoneGoal(editor: GoalEditor = { initialGoal: '' }) {
-    if (!ready || reviewRef.current || goalEditor) return;
-    Keyboard.dismiss();
+  function openPhoneGoal() {
     setMenuOpen(false);
     setStudio(null);
-    goalReceipt.current = null;
-    setGoalEditor(editor);
-  }
-  async function runGoal(goal: string, app: DeviceApp, onProgress: (message: string) => void,
-    signal: AbortSignal, shareControls: boolean): Promise<string> {
-    if (!goalEditor || !deviceControl) throw new Error('请使用 Ada 安卓安装包操控手机。');
-    if (signal.aborted) throw new Error('手机任务已停止。');
-    const modelPlanner = !shareControls ? undefined : subscription
-      ? makeGoalModelPlanner({ model: subscription.model, transport: chatGpt.forAccount(subscription.accountId) })
-      : config ? makeGoalModelPlanner({ config }) : undefined;
-    if (shareControls && !modelPlanner) throw new Error('当前没有已连接的模型，请选择本机规划。');
-    const id = goalEditor.fromChat?.id ?? activeRef.current ?? makeId();
-    const row = { id: makeId(), role: 'assistant' as const, text: '手机任务「' + app.label + '」已发起，尚无已核验的结果。' };
-    const newMessages: StoredMessage[] = [];
-    if (goal !== goalEditor.fromChat?.prompt) newMessages.push({ id: makeId(), role: 'user', text: goal });
-    newMessages.push(row);
-    goalReceipt.current = { chatId: id, messageId: row.id };
-    mutate((old) => {
-      const existing = old.find((c) => c.id === id);
-      const next = existing ? { ...existing, updatedAt: Date.now(), messages: [...existing.messages, ...newMessages] }
-        : { id, title: Array.from(goal).slice(0, 34).join(''), agentId: agent.id, updatedAt: Date.now(), messages: newMessages };
-      return [next, ...old.filter((c) => c.id !== id)];
-    });
-    selectChat(id);
-    const result = await runPhoneGoal({ goal, appLabel: app.label, packageName: app.packageName, bridge: deviceControl,
-      modelPlanner, shareControls, signal, onProgress });
-    const trace = result.history.join(' → ');
-    return trace ? result.message + '\n' + trace : result.message;
-  }
-  function recordGoalResult(text: string) {
-    const target = goalReceipt.current;
-    if (!target) return;
-    goalReceipt.current = null;
-    updateChat(target.chatId, (c) => ({ ...c, updatedAt: Date.now(),
-      messages: c.messages.map((m) => m.id === target.messageId ? { ...m, text } : m),
-    }));
+    go('Workbench');
+    void send('我想操作手机上的应用');
   }
   function openStudio(tab: 'agents' | 'skills') {
     if (!ready || reviewRef.current || (active && requests.current.has(active))) return;
@@ -308,106 +297,234 @@ function Shell({ reducedMotion }: { reducedMotion: boolean }) {
       mutate((old) => old.map((item) => item.agentId === id ? { ...item, agentId: 'ada' } : item));
     }
   }
-  async function send(value: string) {
+  function setTurn(turn: LiveTurn, change: (m: StoredMessage, task: ChatTask) => StoredMessage) {
+    if (requests.current.get(turn.chatId) !== turn || turn.controller.signal.aborted) return;
+    updateChat(turn.chatId, current => ({ ...current, updatedAt:Date.now(),
+      messages:current.messages.map(m => m.id === turn.messageId && m.task ? change(m,m.task) : m) }));
+  }
+
+  function interrupt(turn: LiveTurn, reason: string) {
+    turn.controller.abort();
+    requests.current.delete(turn.chatId);
+    updateChat(turn.chatId, c => ({ ...c, messages:c.messages.map(m =>
+      m.id === turn.messageId ? stopMessage(m,reason) : m) }));
+  }
+
+  function askInChat(turn: LiveTurn, pending: PendingPhoneTurn): Promise<PhoneDecision> {
+    const signal = turn.controller.signal;
+    if (signal.aborted) return Promise.resolve({kind:'decline'});
+    return new Promise(resolve => {
+      const answer = (d: PhoneDecision) => {
+        if (turn.wait?.answer !== answer) return;
+        turn.wait = undefined;
+        signal.removeEventListener('abort', abort);
+        if (d.kind === 'decline' && !signal.aborted) {
+          interrupt(turn, '已取消这次操作。');
+        } else {
+          setTurn(turn, (m,t) => ({...m,task:{...t,status:'running',pending:undefined}}));
+        }
+        resolve(d);
+      };
+      const abort = () => answer({kind:'decline'});
+      turn.wait = {pending,answer};
+      signal.addEventListener('abort', abort, {once:true});
+      setTurn(turn, (m,t) => ({...m,text:'',task:{...t,status:'awaiting',pending}}));
+    });
+  }
+
+  function applyStep(turn: LiveTurn, step: ChatTaskStep) {
+    setTurn(turn, (m,t) => ({...m,task:{...t,steps:replaceItem(t.steps, step)}}));
+  }
+
+  function decidePhone(chatId: string, rendered: StoredMessage, decision: PhoneDecision) {
+    const c = chatsRef.current.find(chat => chat.id === chatId);
+    const row = c?.messages.find(m => m.id === rendered.id);
+    const pending = row?.task?.pending;
+    if (!c || !row || row.task?.status !== 'awaiting' || !pending || pending !== rendered.task?.pending) return;
+    const live = requests.current.get(chatId);
+    if (live) {
+      if (live.messageId === row.id && live.wait?.pending === pending) live.wait.answer(decision);
+      return;
+    }
+    if (decision.kind === 'decline') {
+      updateChat(chatId, current => ({...current,messages:current.messages.map(m => m.id === row.id ? stopMessage(m,'已取消这次操作。') : m)}));
+      return;
+    }
+    const turn: LiveTurn = {chatId,messageId:row.id,controller:new AbortController()};
+    requests.current.set(chatId,turn);
+    setTurn(turn,(m,t) => ({...m,text:'',task:{...t,status:'running',pending:undefined}}));
+    void work(turn,c,row.task.prompt,null,{pending,decision});
+  }
+
+  function resumeTask(chatId: string, message: StoredMessage) {
+    if (chatId !== activeRef.current || requests.current.has(chatId)) return;
+    const task = chatsRef.current.find(c => c.id === chatId)?.messages.find(m => m.id === message.id)?.task;
+    if (task?.status !== 'interrupted' && task?.status !== 'stopped') return;
+    void send('继续', message.id);
+  }
+
+  async function send(value: string, resumeId?: string) {
     const prompt = value.trim();
     if (!ready || !prompt) return;
-    const current = chatsRef.current.find((item) => item.id === activeRef.current);
-    const id = current?.id ?? makeId();
-    if (requests.current.has(id)) return;
-    const ctrl = new AbortController();
-    requests.current.set(id, ctrl);
-    rerender((v) => v + 1);
-    const sender = getAgent(current ? current.agentId : newChatAgent, library.agents);
-    const context = { agentId: sender.id, agent: sender, skill };
-    const attribution = { agentId: sender.id, agentName: sender.name, ...(skill ? { skillName: skill.name } : {}) };
-    setSkillId(null);
-    const input: StoredMessage = { role: 'user', id: makeId(), text: prompt, ...attribution };
-    const cancelling = !skill && /^(?:取消|算了|不用了|停止|cancel)[。！!]?$/i.test(prompt);
-    const previous = (current?.messages || []).map((m) =>
-      cancelling && m.actionStatus === 'pending' && !locked.current.has(m.id)
-        ? { ...m, actionStatus: 'cancelled' as const }
-        : m,
-    );
-    const messages = [...previous, input];
-    const updated: Conversation = {
-      id,
-      agentId: sender.id,
-      title: current?.title || Array.from(prompt).slice(0, 34).join(''),
-      updatedAt: Date.now(),
-      messages,
-    };
-    mutate((old) => [updated, ...old.filter((v) => v.id !== id)]);
-    selectChat(id);
-    try {
-      const phoneGoal = !skill && await resolvePhoneGoalRequest(prompt, deviceControl?.getApps.bind(deviceControl));
-      if (ctrl.signal.aborted) return;
-      if (phoneGoal) {
-        openPhoneGoal({ initialGoal: phoneGoal.goal, app: phoneGoal.app, fromChat: { id, prompt } });
+    let c = chatsRef.current.find(v => v.id === activeRef.current);
+    const id = c?.id ?? makeId();
+    const currentTurn = requests.current.get(id);
+    const pendingRow = c?.messages.slice().reverse().find(m => m.task?.status === 'awaiting' && !!m.task.pending);
+    if (pendingRow?.task?.pending) {
+      const pending = pendingRow.task.pending;
+      let decision: PhoneDecision | undefined;
+      if (stopWords.test(prompt)) decision = {kind:'decline'};
+      else if (pending.kind === 'approval' && agreeWords.test(prompt)) decision = {kind:'approve'};
+      else if (pending.kind === 'permission' && /^(?:我?已(?:经)?开启了?|开好了|继续|好了)[。！!]?$/i.test(prompt)) decision = {kind:'refresh'};
+      else if (pending.kind === 'choose' && prompt.length <= 40) {
+        const candidate = pending.candidates.find(app => app.packageName === prompt || app.label === prompt);
+        if (candidate || !/换个|算一下|帮我|改成|别做|取消|算了|先做|先去|重新|不做|请你/.test(prompt)) decision = {kind:'choose',app:candidate?.packageName ?? prompt};
+      }
+      if (decision) {
+        append(id,{id:makeId(),role:'user',text:prompt});
+        decidePhone(id,pendingRow,decision);
         return;
       }
-      const history = messages.map((m) => ({
-        role: m.role,
-        content:
-          (config || subscription) && m.action
-            ? m.text + '\n手机操作记录 ' + JSON.stringify({
-                action: m.action,
-                status: m.actionStatus,
-              })
-            : m.text,
-      }));
-      let result: AgentReply;
-      const inChat = cancelling ? {
-        text: previous.some((m, i) => m.actionStatus !== current?.messages[i].actionStatus)
-          ? '已取消这段对话中待确认的操作。' : '当前没有待取消的操作。',
-      } : planInChat(history, undefined, context);
-      if (inChat) {
-        result = inChat;
-      } else if (subscription) {
-        result = await planSubscriptionReply(
-          history,
-          subscription.model,
-          chatGpt.forAccount(subscription.accountId),
-          ctrl.signal,
-          context,
-        );
-      } else if (config && isClaudeEndpoint(config.baseUrl)) {
-        result = await planClaudeReply(history, config, ctrl.signal, context);
-      } else {
-        result = await planReply(history, config, ctrl.signal, context);
+    }
+    const lastReply = c?.messages.slice().reverse().find(m => m.role === 'assistant');
+    const resumeRow = resumeId ? c?.messages.find(m => m.id === resumeId) : /^继续(?:吧)?[。！!]?$/i.test(prompt) ? lastReply : undefined;
+    const hasActiveQuestion = lastReply?.task?.status === 'awaiting' && !lastReply.task.pending;
+    const oldTask = resumeRow?.task;
+    const resume = oldTask && (oldTask.status === 'stopped' || oldTask.status === 'interrupted') ? oldTask : undefined;
+    const taskPrompt = resume?.prompt ?? prompt;
+    const completedPhone = resume?.steps.slice().reverse().find(s =>
+      s.name === '应用内操作' && s.status === 'completed');
+    const priorPhone = completedPhone && resume ? {
+      goal:resume.prompt, status:'observed' as const, message:completedPhone.summary,
+    } : undefined;
+    const cancelling = !skill && stopWords.test(prompt);
+    if (currentTurn) interrupt(currentTurn,cancelling ? '已停止。' : '已按你的新要求中止这一步。');
+    else if (pendingRow) updateChat(id,v => ({...v,messages:v.messages.map(m => m.id === pendingRow.id ? stopMessage(m,'已按你的新要求中止这一步。') : m)}));
+    c = chatsRef.current.find(v=>v.id === id);
+    const sender = getAgent(c ? c.agentId : newChatAgent,library.agents);
+    const attribution = {agentId:sender.id,agentName:sender.name,...(skill ? {skillName:skill.name} : {})};
+    const input: StoredMessage = {id:makeId(),role:'user',text:prompt,...attribution};
+    const previous = (c?.messages ?? []).map(m => hasActiveQuestion && m.id === lastReply?.id && m.task
+      ? {...m,task:{...m.task,status:cancelling ? 'stopped' as const : 'completed' as const}}
+      : cancelling && m.actionStatus === 'pending' && !locked.current.has(m.id)
+      ? {...m,actionStatus:'cancelled' as const} : m);
+    const row: StoredMessage = {id:makeId(),role:'assistant',text:'',...attribution,
+      task:{prompt:taskPrompt,status:'running',steps:[]}};
+    if (cancelling) {
+      delete row.task;
+      row.text = currentTurn || pendingRow || previous.some((m,i) => m !== c?.messages[i]) ? '已停止。' : '当前没有正在进行的任务。';
+    }
+    const next: Conversation = {...c,id,agentId:sender.id,title:c?.title || Array.from(prompt).slice(0,34).join(''),
+      updatedAt:Date.now(),messages:[...previous,input,row]};
+    mutate(old => [next,...old.filter(v=>v.id !== id)]);
+    selectChat(id);
+    setSkillId(null);
+    if (cancelling) return;
+    const turn: LiveTurn = {chatId:id,messageId:row.id,controller:new AbortController()};
+    requests.current.set(id,turn);
+    void work(turn,next,taskPrompt,skill,undefined,priorPhone);
+  }
+
+  async function work(turn: LiveTurn, c: Conversation, prompt: string, selectedSkill: SkillDefinition | null, resumed?: ResumePhone,
+    priorPhone?: {goal:string;status:'observed';message:string}) {
+    const { signal } = turn.controller;
+    const sender = getAgent(c.agentId,library.agents);
+    const context = {agentId:sender.id,agent:sender,skill:selectedSkill};
+    const modelName = subscription ? 'OpenAI · '+subscription.model : config ? new URL(config.baseUrl).host+' · '+config.model : null;
+    const source = subscription ? {model:subscription.model,transport:chatGpt.forAccount(subscription.accountId)} : config ? {config} : null;
+    const rowIndex = c.messages.findIndex(m=>m.id===turn.messageId);
+    const messages = historyForModel(rowIndex < 0 ? c.messages : c.messages.slice(0,rowIndex));
+    if (messages.at(-1)?.role === 'user' && prompt !== messages.at(-1)?.content) {
+      messages.push({role:'user',content:prompt});
+    }
+    const previousPhone = c.workspace?.lastPhoneApp && c.workspace?.lastPhoneGoal ?
+      {app:c.workspace.lastPhoneApp,goal:c.workspace.lastPhoneGoal} : undefined;
+    const activeNow = () => !signal.aborted && requests.current.get(c.id) === turn;
+    async function saveWorkspace<K extends 'checklist' | 'draft'>(key: K, value: ChatWorkspace[K], expectedRevision?: number) {
+      if (!activeNow()) throw new Error('任务已停止。');
+      if (!historyReadable.current) throw new Error('无法保存到这段对话。');
+      const previous = chatsRef.current.find(v => v.id === c.id)?.workspace;
+      if (key === 'draft' && (previous?.draft?.revision ?? 0) !== expectedRevision) {
+        throw new Error('工作稿已变化，请重新读取后再修改。');
       }
-      if (!ctrl.signal.aborted)
-        append(id, {
-          id: makeId(),
-          role: 'assistant',
-          text: result.text,
-          ...attribution,
-          ...(result.action ? { action: result.action, actionStatus: 'pending' as const } : {}),
+      const next = applyChange(old => old.map(v => v.id !== c.id ? v : {
+        ...v, workspace:{checklist:[],...v.workspace,[key]:value},
+      }));
+      try {
+        await saveConversations(next);
+      } catch (error) {
+        mutate(old => old.map(v => v.id !== c.id || v.workspace?.[key] !== value ? v : {
+          ...v, workspace:{...v.workspace!,[key]:key === 'checklist' ? previous?.checklist ?? [] : previous?.draft},
+        }));
+        throw error;
+      }
+    }
+    async function phone(app: string, goal: string, restored?: PendingPhoneTurn): Promise<GoalResult> {
+      let selected: DeviceApp | undefined;
+      const id = makeId();
+      const result = await phoneTurn({goal,app,device:deviceControl,previousApp:previousPhone?.app,
+        signal,modelName,modelPlanner:source ? makeGoalModelPlanner(source) : undefined,restoredApproval:restored,
+        ask:pending=>askInChat(turn,pending),onStart:async scope => {
+          if (!activeNow()) throw new Error('任务已停止。');
+          selected = scope;
+          setTurn(turn,(m,t)=>({...m,task:{...t,pending:undefined,status:'running'}}));
+          if (historyReadable.current) await saveConversations(chatsRef.current);
+        },onProgress:summary=>applyStep(turn,{id,name:'应用内操作',summary,status:'running'})});
+      if (selected && activeNow()) {
+        applyStep(turn,{id,name:'应用内操作',summary:[...result.history,result.message].join(' → '),
+          status:result.status==='completed' || result.status==='observed' ? 'completed' : result.status==='stopped' ? 'interrupted' : 'failed'});
+        if (result.status === 'completed' || result.status === 'observed') {
+          const scope = selected;
+          updateChat(c.id,v=>({...v,workspace:{checklist:[],...v.workspace,lastPhoneApp:scope,lastPhoneGoal:goal}}));
+        }
+      }
+      return result;
+    }
+    try {
+      let reply: AgentReply & { awaitingInput?: boolean };
+      if (selectedSkill) {
+        const local = planInChat(messages,undefined,context);
+        reply = local ?? (subscription
+          ? await planSubscriptionReply(messages,subscription.model,chatGpt.forAccount(subscription.accountId),signal,context)
+          : config && isClaudeEndpoint(config.baseUrl) ? await planClaudeReply(messages,config,signal,context)
+          : await planReply(messages,config,signal,context));
+      } else {
+        let resumedResult: (GoalResult & {goal:string}) | undefined;
+        if (resumed) {
+          const p = resumed.pending;
+          const app = resumed.decision.kind === 'choose' ? resumed.decision.app : p.kind === 'choose' ? '' : p.app.packageName;
+          resumedResult = {...await phone(app,p.goal,resumed.decision.kind === 'approve' ? p : undefined),goal:p.goal};
+        }
+        if (!activeNow()) return;
+        const detectedPhone = resumed ? null : await resolvePhoneGoalRequest(prompt,deviceControl?.getApps.bind(deviceControl));
+        reply = await runChatAgent({messages,notes:c.workspace?.checklist ?? [],
+          model:source ? makeChatAgentModel(source) : undefined,signal,context,detectedPhone,
+          lastPhone:previousPhone,
+          resumeAfterPhone:resumedResult ?? priorPhone,phone:(app,goal)=>phone(app,goal),
+          onStep:step=>applyStep(turn,step),
+          saveNotes:items=>saveWorkspace('checklist',items),
+          draft:c.workspace?.draft,
+          saveDraft:(next,expectedRevision)=>saveWorkspace('draft',next,expectedRevision ?? next.revision-1),
         });
-    } catch (e) {
-      if (!ctrl.signal.aborted)
-        append(id, {
-          id: makeId(),
-          role: 'assistant',
-          text: e instanceof Error ? e.message : '请求失败，请重试。',
-          ...attribution,
-          ...(subscription ? { subscriptionError: true } : {}),
-        });
+      }
+      setTurn(turn,(m,t)=>({...m,text:reply.text,task:{...t,pending:undefined,status:reply.awaitingInput ? 'awaiting' : t.steps.some(s=>s.status==='failed') ? 'failed' : 'completed'},
+        ...(reply.action ? {action:reply.action,actionStatus:'pending'} : {})}));
+    } catch (err) {
+      setTurn(turn,(m,t)=>({...m,text:err instanceof Error ? err.message : '这项任务暂时未能完成。',
+        task:{...t,pending:undefined,status:'failed',steps:t.steps.map(s=>s.status==='running' ? {...s,status:'failed'} : s)},
+        ...(subscription ? {subscriptionError:true} : {})}));
     } finally {
-      if (requests.current.get(id) === ctrl) requests.current.delete(id);
-      rerender((v) => v + 1);
+      if (requests.current.get(c.id) === turn) requests.current.delete(c.id);
+      rerender(v=>v+1);
     }
   }
+
   function stop() {
-    if (!chat) return;
-    const ctrl = requests.current.get(chat.id);
-    if (!ctrl) return;
-    ctrl.abort();
-    requests.current.delete(chat.id);
-    append(chat.id, { role: 'assistant', id: makeId(), text: '已停止生成。' });
-    rerender((v) => v + 1);
+    const turn = activeRef.current && requests.current.get(activeRef.current);
+    if (turn) interrupt(turn,'已停止。已经完成的步骤保存在这段对话里。');
   }
   function remove(id: string) {
-    requests.current.get(id)?.abort();
+    requests.current.get(id)?.controller.abort();
     requests.current.delete(id);
     if (activeRef.current === id) selectChat(null);
     mutate((old) => old.filter((v) => v.id !== id));
@@ -506,6 +623,9 @@ function Shell({ reducedMotion }: { reducedMotion: boolean }) {
   }
   async function changePreferences(next: ModelPreferences) {
     await saveModelPreferences(next);
+    for (const turn of [...requests.current.values()]) {
+      interrupt(turn,'模型设置已更改。可以使用当前模型继续任务。');
+    }
     setPreferences(next);
   }
   async function selectSubscription(model: string | null) {
@@ -555,6 +675,10 @@ function Shell({ reducedMotion }: { reducedMotion: boolean }) {
                 newVersion={newVersion}
                 working={!!active && requests.current.has(active)}
                 actionBusy={locked.current}
+                renderTurnControls={(message) => chat && message.task ? <TurnControls task={message.task}
+                  decide={decision => decidePhone(chat.id, message, decision)}
+                  settings={() => { void deviceControl?.openAccessibilitySettings().catch(() => setError('请在安卓无障碍设置中开启 Ada 服务。')); }}
+                  resume={() => resumeTask(chat.id, message)} /> : null}
                 onSend={send}
                 onStop={stop}
                 onConfirm={confirm}
@@ -634,9 +758,6 @@ function Shell({ reducedMotion }: { reducedMotion: boolean }) {
         onSelectAgent={selectAgent} onSelectSkill={selectSkill}
         onSaveCustom={saveCustom} onDeleteCustom={deleteCustom}
         onSaveAgent={saveAgent} onDeleteAgent={deleteAgent} onDismiss={() => setStudio(null)} />
-      {goalEditor && <PhoneGoalDialog initialGoal={goalEditor.initialGoal} suggestedApp={goalEditor.app}
-        modelName={subscription ? 'OpenAI · ' + subscription.model : config ? new URL(config.baseUrl).host + ' · ' + config.model : null}
-        onRun={runGoal} onResult={recordGoalResult} onDismiss={() => setGoalEditor(null)} />}
       {review && (!review.action || review.action.type === 'device') && (
         <DeviceTaskDialog action={review.action} onStarted={(app) => deviceStarted(review, app)}
           onDismiss={() => closeReview(review)} />

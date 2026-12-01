@@ -242,6 +242,25 @@ function viewSignature(items: GoalItem[]): string {
   return JSON.stringify(items.map(({ label, selected, clickable, scrollable, checked, role }) => [label, selected, clickable, scrollable, checked, role]));
 }
 
+export function describePhoneGoal(goal: string, appLabel: string, packageName: string):
+    { mode: GoalMode; target: string; checkOnly: boolean } | { error: string } {
+  if (!packageName.trim() || packageName.length > 255) return { error: '请选择手机上安装的目标应用。' };
+  const navigation = parseNavigationGoal(goal, appLabel);
+  // Scope-only app phrases such as “在绘图里把线条改为蓝色” can resemble long tab names.
+  // Prefer an operation only when the request explicitly describes a change/calculation rather than opening a page.
+  const operation = !navigation?.mode && !navigation?.checkOnly &&
+    /(?:算出|算一下|计算|统计|求出|加上|乘以|除以|按下|设(?:为|成)|改(?:为|成)|调(?:为|成)|切换成|打开开关|关闭|启用|停用|选择.*(?:色|字体)|把.+(?:调整|调至|切换|改|设)|\b(?:calculate|compute|multiply|divide|enable|disable|set .+ to|change .+ to|turn .+ (?:on|off))\b)/i.test(goal);
+  const interactive = !navigation || operation;
+  if (interactive && !validInteractiveGoal(goal)) return { error: '这个目标无法在当前交互范围内安全执行。' };
+  const target = !interactive && navigation ? navigation.target : goal.trim();
+  const checkOnly = !interactive && navigation ? navigation.checkOnly : interactiveCheckOnly(goal);
+  const mode: GoalMode = interactive ? 'interactive' : navigation?.mode ?? 'navigate';
+  if ((mode === 'startStopwatch' || mode === 'pauseStopwatch') && !stockClocks.has(packageName)) {
+    return { error: '秒表状态操作仅支持可核验的系统时钟。' };
+  }
+  return { target, checkOnly, mode };
+}
+
 export async function runPhoneGoal(options: PhoneGoalOptions): Promise<GoalResult> {
   const { bridge, signal, goal, appLabel, packageName, modelPlanner, onProgress } = options;
   const history: string[] = [];
@@ -249,22 +268,12 @@ export async function runPhoneGoal(options: PhoneGoalOptions): Promise<GoalResul
   const result = (status: GoalResult['status'], message: string): GoalResult => ({ status, message, steps, history: [...history] });
   const stopped = () => result('stopped', '任务已停止，未核实最终结果。');
   if (signal?.aborted) return stopped();
-  const navigation = parseNavigationGoal(goal, appLabel);
-  // Scope-only app phrases such as “在绘图里把线条改为蓝色” can resemble long tab names.
-  // Prefer an operation only when the request explicitly describes a change/calculation rather than opening a page.
-  const operation = !navigation?.mode && !navigation?.checkOnly &&
-    /(?:算出|算一下|计算|统计|求出|加上|乘以|除以|按下|设(?:为|成)|改(?:为|成)|调(?:为|成)|切换成|打开开关|关闭|启用|停用|选择.*(?:色|字体)|把.+(?:调整|调至|切换|改|设)|\b(?:calculate|compute|multiply|divide|enable|disable|set .+ to|change .+ to|turn .+ (?:on|off))\b)/i.test(goal);
-  const interactive = !navigation || operation;
-  if (interactive && !validInteractiveGoal(goal)) return result('unverified', '这个目标无法在当前交互范围内安全执行。');
+  const plan = describePhoneGoal(goal, appLabel, packageName);
+  if ('error' in plan) return result('unverified', plan.error);
+  const { target, checkOnly, mode } = plan;
+  const interactive = mode === 'interactive';
   if (interactive && !modelPlanner) return result('unverified', '这个交互任务需要模型规划。请在模型设置中连接模型，并在任务面板确认使用。');
   if (modelPlanner && options.shareControls !== true) return result('stopped', '需要先确认是否将目标和可见控件发送给当前模型。');
-  if (!packageName.trim() || packageName.length > 255) return result('unverified', '请选择手机上安装的目标应用。');
-  const target = !interactive && navigation ? navigation.target : goal.trim();
-  const checkOnly = !interactive && navigation ? navigation.checkOnly : interactiveCheckOnly(goal);
-  const mode: GoalMode = interactive ? 'interactive' : navigation?.mode ?? 'navigate';
-  if ((mode === 'startStopwatch' || mode === 'pauseStopwatch') && !stockClocks.has(packageName)) {
-    return result('unverified', '秒表状态操作仅支持可核验的系统时钟。');
-  }
   const controller = new AbortController();
   let session = '';
   let stopTask: Promise<void> | undefined;

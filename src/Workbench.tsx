@@ -5,6 +5,7 @@ import {
   Linking,
   Platform,
   ScrollView,
+  Share,
   StyleSheet,
   TextInput,
   useWindowDimensions,
@@ -21,10 +22,11 @@ import {
   TouchableRipple,
 } from 'react-native-paper';
 import { describeAction } from './actions';
-import { getAgent, getSkill, type AgentId, type AgentProfile, type SkillDefinition } from './agentSkills';
+import { getAgent, type AgentId, type AgentProfile, type SkillDefinition } from './agentSkills';
 import { Arrival, RoleFadeThrough, SkillSlot, ThinkingDots, useReducedMotion } from './motion';
 import type { AgentAction } from './engine';
 import type { ActionStatus, Conversation, StoredMessage } from './storage';
+import type { ChatDraft } from './chatTaskTypes';
 import { colors as c, materialIcon, type Glyph } from './theme';
 
 // Keep these references stable so Paper's icon transition only runs on a real change.
@@ -42,15 +44,6 @@ const phoneTools: Record<AgentAction['type'], ToolStyle> = {
   device: { label: '逐步操控', glyph: 'touch-app', color: c.blue, container: '#DAE9FF' },
 };
 
-type Shortcut = { glyph: Glyph; label: string; prompt: string; color: string; home?: boolean };
-const shortcuts: Shortcut[] = [
-  { glyph: 'calculate', label: '算一笔折扣', prompt: '计算 128 × 0.8', color: c.blue, home: true },
-  { glyph: 'event', label: '安排日程', prompt: '明天下午三点提醒我参加读书会', color: phoneTools.calendar.color, home: true },
-  { glyph: 'place', label: '找附近地点', prompt: '查找附近的咖啡馆', color: phoneTools.maps.color, home: true },
-  { glyph: 'search', label: '搜索网页', prompt: '搜索今天的科技新闻', color: phoneTools.search.color, home: true },
-  { glyph: 'schedule', label: '查看当前时间', prompt: '现在几点了？', color: c.blue },
-  { glyph: 'wifi', label: '打开 Wi-Fi 设置', prompt: '帮我打开 Wi-Fi 设置', color: c.blue },
-];
 const statusLabels: Record<Exclude<ActionStatus, 'pending'>, string> = {
   opened: '已打开', started: '任务已启动', cancelled: '已取消',
   saved: '已保存到日历', saveUnconfirmed: '保存结果待核对', draftOpened: '已打开日历草稿',
@@ -79,6 +72,7 @@ type Props = {
   onSettings: () => void;
   onDevice: () => void;
   onPhoneGoal: () => void;
+  renderTurnControls?: (message: StoredMessage) => React.ReactNode;
 };
 
 function ActionCard({
@@ -149,34 +143,104 @@ function ActionCard({
 }
 
 const personaStyle = {
-  ada: { ink: '#1959A8', tint: '#DFEBFC', headline: '今天想从哪里开始？' },
+  ada: { ink: '#1959A8', tint: '#DFEBFC', headline: '想让我做什么？' },
   planner: { ink: '#236453', tint: '#DDF1E9', headline: '今天要安排些什么？' },
   writer: { ink: '#654187', tint: '#F0E6FA', headline: '今天想写点什么？' },
 };
-const customStyle = { ink: '#705029', tint: '#F8ECD9', headline: '今天想一起完成什么？' };
+const customStyle = { ink: '#705029', tint: '#F8ECD9', headline: '想一起完成什么？' };
 function styleFor(id: AgentId) {
   return id === 'ada' || id === 'planner' || id === 'writer' ? personaStyle[id] : customStyle;
 }
+
 function StudioGlyph({ name, size, color }: { name: string; size: number; color: string }) {
   const glyph = Object.prototype.hasOwnProperty.call(MaterialIcons.glyphMap, name)
     ? name as Glyph : 'auto-awesome';
   return <MaterialIcons name={glyph} size={size} color={color} accessibilityElementsHidden importantForAccessibility="no" />;
 }
-function Suggestion({ label, icon, onPress, disabled }: {
-  label: string; icon: React.ReactNode; onPress: () => void; disabled: boolean;
-}) {
-  return (
-    <TouchableRipple style={s.pill} accessibilityRole="button" accessibilityLabel={label}
-      disabled={disabled} onPress={onPress} rippleColor="#E0E9F8">
-      <View style={s.suggestionBody}>{icon}<Text style={s.pillText}>{label}</Text></View>
+function TaskActivity({ task, reduced, onExpand }: { task: NonNullable<StoredMessage['task']>; reduced: boolean; onExpand: () => void }) {
+  const [expanded, setExpanded] = useState(false);
+  if (!task.steps.length) return null;
+  const latest = task.steps[task.steps.length - 1];
+  const live = task.status === 'running';
+  const statusIcon: Glyph = task.status === 'failed' ? 'error-outline' :
+    task.status === 'interrupted' || task.status === 'stopped' ? 'pause-circle-outline' :
+    task.status === 'awaiting' ? 'schedule' : 'check-circle-outline';
+  const title = live ? latest.name : task.steps.length === 1 ? latest.name : task.steps.length + ' 步操作';
+
+  return <View style={s.activity}>
+    <TouchableRipple accessibilityRole="button" accessibilityLabel={(expanded ? '收起' : '展开') + '执行记录，' + title}
+      accessibilityState={{ expanded }} aria-expanded={expanded} onPress={() => {
+        if (!expanded) onExpand();
+        setExpanded(!expanded);
+      }} style={s.activityButton}>
+      <View style={s.activityHeader}>
+        {live ? <ThinkingDots reduced={reduced} color={c.blue} /> :
+          <MaterialIcons name={statusIcon} size={16} color={c.muted} accessible={false} />}
+        <Text numberOfLines={2} style={[s.activityTitle, live && { color: c.blue }]}>{title}</Text>
+        <MaterialIcons name={expanded ? 'expand-less' : 'expand-more'} size={18} color={c.muted} accessible={false} />
+      </View>
     </TouchableRipple>
-  );
+    {live && !expanded && latest.summary ? <Text accessibilityLiveRegion="polite" numberOfLines={2}
+      style={s.liveDetail}>{latest.summary}</Text> : null}
+    {expanded && <View style={s.activityList}>
+      {task.steps.map(step => <View key={step.id} style={s.activityLine}>
+        <MaterialIcons name={step.status === 'completed' ? 'check' : step.status === 'failed' ? 'error-outline' :
+          step.status === 'interrupted' ? 'pause' : 'schedule'} size={15} color={step.status === 'running' ? c.blue : c.muted} accessible={false} />
+        <View style={{ flex: 1 }}>
+          <Text style={s.stepName}>{step.name}</Text>
+          {!!step.summary && <Text selectable style={s.stepDetail}>{step.summary}</Text>}
+        </View>
+      </View>)}
+    </View>}
+  </View>;
+}
+
+function DraftCard({ draft, onExpand }: { draft: ChatDraft; onExpand: () => void }) {
+  const [expanded, setExpanded] = useState(false);
+  const [shareError, setShareError] = useState(false);
+  async function share() {
+    setShareError(false);
+    try {
+      await Share.share({ title: draft.title, message: draft.title + '\n\n' + draft.body },
+        { dialogTitle: '分享工作稿', subject: draft.title });
+    } catch { setShareError(true); }
+  }
+  return <View style={s.draftCard}>
+    <TouchableRipple accessibilityRole="button" accessibilityLabel={(expanded ? '收起工作稿，' : '展开工作稿，') + draft.title + '，第 ' + draft.revision + ' 版'}
+      accessibilityState={{ expanded }} aria-expanded={expanded} onPress={() => {
+        if (!expanded) onExpand();
+        setExpanded(!expanded);
+      }} style={s.draftToggle}>
+      <View style={s.draftHeader}>
+        <MaterialIcons name="description" color={c.blue} size={23} accessible={false} />
+        <View style={{ flex: 1 }}>
+          <Text style={s.draftCaption}>工作稿 · 第 {draft.revision} 版</Text>
+          <Text numberOfLines={expanded ? undefined : 2} style={s.draftTitle}>{draft.title}</Text>
+        </View>
+        <MaterialIcons name={expanded ? 'expand-less' : 'expand-more'} size={20} color={c.muted} accessible={false} />
+      </View>
+    </TouchableRipple>
+    {expanded && <View style={s.draftContent}>
+      <Text selectable style={s.chatText}>{draft.body}</Text>
+      {Platform.OS !== 'web' && <Button compact icon={materialIcon('share')} style={{ alignSelf: 'flex-start' }}
+        accessibilityLabel="分享工作稿" onPress={share}>分享</Button>}
+      {shareError && <Text style={s.stepDetail} accessibilityLiveRegion="polite">分享未打开，可以长按正文复制。</Text>}
+    </View>}
+  </View>;
 }
 
 export default function Workbench(p: Props) {
   const { width, height, fontScale } = useWindowDimensions();
   const compact = height < 640 || width < 345;
-  const [draft, setDraft] = useState('');
+  const draftKey = p.chat?.id ?? 'new:' + p.newVersion;
+  const drafts = useRef(new Map<string, string>());
+  const [, refreshDraft] = useState(0);
+  const draft = drafts.current.get(draftKey) ?? '';
+  function setDraft(value: string) {
+    if (value) drafts.current.set(draftKey, value);
+    else drafts.current.delete(draftKey);
+    refreshDraft(version => version + 1);
+  }
   const [focused, setFocused] = useState(false);
   const [toolsVisible, setToolsVisible] = useState(false);
   const scroll = useRef<ScrollView>(null);
@@ -195,17 +259,14 @@ export default function Workbench(p: Props) {
     submittedNewThread.current = false;
   }, [p.chat?.id, count, p.agentId]);
   const persona = styleFor(p.agentId);
-  const showModelName = width >= 485 || (width >= 370 && fontScale <= 1.1 && p.agent.name.length <= 5);
-  const suggestions = p.agentId === 'ada' ? shortcuts.filter(tool => tool.home)
-    : p.agentId === 'planner' ? shortcuts.filter(tool => tool.glyph === 'event' || tool.glyph === 'schedule') : [];
-  const skillSuggestions = p.agent.skillIds.map(id => getSkill(id)).filter((skill): skill is SkillDefinition => !!skill);
-  const canSend = p.ready && !p.working;
+  const showModelName = width >= 335 && fontScale <= 1.5;
+  const canSend = p.ready;
+  const canConfigure = p.ready && !p.working;
   const needsModel = p.skill?.kind === 'model' && !p.hasModel;
   const hasSendableDraft = canSend && draft.trim().length > 0;
   const modelName = p.modelName;
 
   useEffect(() => {
-    setDraft('');
     setToolsVisible(false);
   }, [p.newVersion, p.chat?.id]);
 
@@ -221,7 +282,7 @@ export default function Workbench(p: Props) {
   function send(value: string) {
     const text = value.trim();
     if (!canSend) return;
-    if (needsModel) {
+    if (needsModel && !p.working) {
       Keyboard.dismiss();
       p.onSettings();
       return;
@@ -275,7 +336,9 @@ export default function Workbench(p: Props) {
                         {[message.agentId && message.agentId !== 'ada' ? message.agentName || getAgent(message.agentId).name : '', message.skillName].filter(Boolean).join(' · ')}
                       </Text>
                     )}
-                    <Text selectable style={s.chatText}>{message.text}</Text>
+                    {message.task && <TaskActivity task={message.task} reduced={reduced} onExpand={() => { nearBottom.current = false; }} />}
+                    {!!message.text && <Text selectable style={s.chatText}>{message.text}</Text>}
+                    {p.renderTurnControls?.(message)}
                   </View>
                 </View>
                 {message.subscriptionError && (
@@ -295,55 +358,30 @@ export default function Workbench(p: Props) {
               </Arrival>
             ),
           )}
-          {p.working && (
+          {p.working && !p.chat.messages.some(m => m.task?.status === 'running' && m.task.steps.length > 0) && (
             <View style={[s.row, { gap: 10 }]} accessibilityLiveRegion="polite">
               <ThinkingDots reduced={reduced} color={persona.ink} />
               <Text style={s.status}>{p.agent.name} 正在处理…</Text>
             </View>
           )}
+          {p.chat.workspace?.draft && <DraftCard key={p.chat.id} draft={p.chat.workspace.draft}
+            onExpand={() => { nearBottom.current = false; }} />}
         </ScrollView>
       ) : (
         <ScrollView
           keyboardShouldPersistTaps="handled"
           style={s.scroll}
-          contentContainerStyle={[
-            s.welcome,
-            { paddingTop: compact ? 22 : Math.min(90, height * 0.09) },
-          ]}
+          contentContainerStyle={[s.welcome, { paddingVertical: compact ? 12 : 30 }]}
         >
-          <View style={s.welcomeBody}>
-            <RoleFadeThrough identity={p.agentId} reduced={reduced} play={animateAgent}>
-              <Text style={[s.hello, { color: persona.ink }]}>{p.agentId === 'ada' ? '你好' : p.agent.name}</Text>
-              <Text accessibilityRole="header" style={[s.headline, { fontSize: compact ? 28 : 32, lineHeight: compact ? 38 : 44 }]}>
-                {persona.headline}
-              </Text>
-            </RoleFadeThrough>
-            <TouchableRipple accessibilityRole="button" accessibilityLabel="操控手机"
-              accessibilityHint="选择应用，告诉 Ada 你想完成什么。" disabled={!p.ready}
-              rippleColor="#C4D9F8" onPress={openPhoneGoal} style={s.phoneGoal}>
-              <View style={s.phoneGoalRow}>
-                <View style={s.phoneDisc}><MaterialIcons name="touch-app" size={23} color="#17579F" accessible={false} /></View>
-                <View style={{ flex: 1 }}>
-                  <Text style={s.phoneTitle}>操控手机</Text>
-                  <Text style={s.phoneDetail}>选择应用，告诉 Ada 你想完成什么。</Text>
-                </View>
-                <MaterialIcons name="arrow-forward" size={21} color="#17579F" accessible={false} />
+          <RoleFadeThrough identity={p.agentId} reduced={reduced} play={animateAgent}>
+            <View style={s.welcomeBody}>
+              <View style={[s.welcomeMark, { backgroundColor: persona.tint }]} accessible={false}>
+                <StudioGlyph name={p.agent.icon} size={28} color={persona.ink} />
               </View>
-            </TouchableRipple>
-            <Arrival key={p.agentId} kind="suggestions" reduced={reduced} play={animateAgent}
-              style={s.suggestions}>
-              {skillSuggestions.slice(0, p.agentId === 'ada' ? 1 : 3).map(skill => (
-                <Suggestion key={skill.id} label={skill.name} disabled={!canSend}
-                  icon={<StudioGlyph name={skill.icon} color={persona.ink} size={21} />}
-                  onPress={() => { Keyboard.dismiss(); p.onSelectSkill(skill); }} />
-              ))}
-              {!p.skill && suggestions.map(tool => (
-                <Suggestion key={tool.label} label={tool.label} disabled={!canSend || !!draft.trim()}
-                  icon={<MaterialIcons name={tool.glyph} color={tool.color} size={21} />}
-                  onPress={() => send(tool.prompt)} />
-              ))}
-            </Arrival>
-          </View>
+              <Text accessibilityRole="header" style={[s.headline, { fontSize: compact ? 28 : 32,
+                lineHeight: compact ? 40 : 44 }]}>{persona.headline}</Text>
+            </View>
+          </RoleFadeThrough>
         </ScrollView>
       )}
       <View style={s.composeArea}>
@@ -366,7 +404,7 @@ export default function Workbench(p: Props) {
             editable={p.ready}
             maxLength={4000}
             placeholder={p.skill ? p.skill.id === 'checklist' ? '输入待办事项，可用换行分隔' : '输入或粘贴要处理的文字'
-              : '问问' + (p.agentId === 'ada' ? ' Ada' : p.agent.name)}
+              : p.working ? '补充要求或调整方向…' : '给 ' + p.agent.name + ' 发消息…'}
             placeholderTextColor={c.muted}
             multiline
             onFocus={() => setFocused(true)}
@@ -386,53 +424,43 @@ export default function Workbench(p: Props) {
             }}
           />
           <View style={s.toolbar}>
-            <TouchableRipple accessibilityRole="button" accessibilityLabel={'切换对话角色，当前为' + p.agent.name}
-              disabled={!canSend} onPress={() => { Keyboard.dismiss(); p.onOpenAgents(); }}
-              rippleColor="#D4E2F6" style={[s.agentPill, { width: width < 350 ? 107 : 128 }]}>
-              <RoleFadeThrough identity={p.agentId} play={animateAgent} reduced={reduced}>
-                <View style={[s.agentInner, { backgroundColor: persona.tint }]}>
-                  <StudioGlyph name={p.agent.icon} color={persona.ink} size={17} />
-                  <Text numberOfLines={1} style={[s.controlText, { color: persona.ink }]}>{p.agent.name}</Text>
-                  {width >= 350 && <MaterialIcons name="arrow-drop-down" size={16} color={persona.ink} />}
-                </View>
-              </RoleFadeThrough>
-            </TouchableRipple>
-            <TouchableRipple accessibilityRole="button" accessibilityLabel="选择技能" disabled={!canSend}
-              onPress={() => { Keyboard.dismiss(); p.onOpenSkills(); }} style={s.skillsButton}>
-              <View style={[s.row, { gap: 4 }]}>
-                <MaterialIcons name="auto-awesome-motion" color={c.body} size={17} />
-                <Text style={s.controlText}>技能</Text>
-              </View>
-            </TouchableRipple>
-            <IconButton icon={materialIcon('add')} size={20} iconColor={c.body} accessibilityLabel="选择聊天工具"
-              style={s.toolButton} disabled={!canSend}
+            <IconButton icon={materialIcon('add')} size={22} iconColor={c.body} accessibilityLabel="更多聊天选项"
+              style={s.toolButton} disabled={!canConfigure}
               onPress={() => { Keyboard.dismiss(); setToolsVisible(true); }} />
-            <View style={s.toolbarSpace} />
             {!needsModel && <TouchableRipple accessibilityRole="button" accessibilityLabel={'选择模型，当前为' + modelName}
-              style={[s.mode, !showModelName && s.modeIcon]} disabled={!p.ready}
-              onPress={() => { Keyboard.dismiss(); p.onSettings(); }}>
-              <View style={[s.row, { gap: 2 }]}>
+              style={s.mode} disabled={!canConfigure} onPress={() => { Keyboard.dismiss(); p.onSettings(); }}>
+              <View style={[s.row, { gap: 3 }]}>
                 {showModelName ? <>
-                  <Text numberOfLines={1} style={[s.modelLabel, { flexShrink: 1 }]}>{modelName}</Text>
-                  <MaterialIcons name="arrow-drop-down" size={14} color={c.body} />
-                </> : <MaterialIcons name="tune" size={19} color={c.body} />}
+                  <Text numberOfLines={1} style={s.modelLabel}>{modelName}</Text>
+                  <MaterialIcons name="expand-more" size={15} color={c.body} accessible={false} />
+                </> : <MaterialIcons name="tune" size={19} color={c.body} accessible={false} />}
               </View>
             </TouchableRipple>}
+            {p.agentId !== 'ada' && <TouchableRipple accessibilityRole="button" accessibilityLabel={'切换对话角色，当前为' + p.agent.name}
+              disabled={!canConfigure} onPress={() => { Keyboard.dismiss(); p.onOpenAgents(); }} style={s.roleButton}>
+              <View style={[s.row, { gap: 4 }]}>
+                <StudioGlyph name={p.agent.icon} color={persona.ink} size={16} />
+                {width > 390 && <Text numberOfLines={1} style={s.modelLabel}>{p.agent.name}</Text>}
+              </View>
+            </TouchableRipple>}
+            <View style={s.toolbarSpace} />
+            {p.working && <IconButton icon={stopIcon} accessibilityLabel="停止执行" size={21} iconColor={c.body}
+              containerColor="#EAF0F7" style={s.sendButton} onPress={p.onStop} />}
             {needsModel && !p.working ? (
               <Button mode="contained" compact accessibilityLabel="选择模型以使用技能" disabled={!p.ready}
                 onPress={() => { Keyboard.dismiss(); p.onSettings(); }}>选择模型</Button>
-            ) : (
+            ) : (!p.working || !!draft.trim()) && (
               <IconButton
                 animated={!reduced}
-                icon={p.working ? stopIcon : sendIcon}
-                accessibilityLabel={p.working ? '停止生成' : '发送指令'}
+                icon={sendIcon}
+                accessibilityLabel={p.working ? '发送补充要求' : '发送指令'}
                 size={21}
-                disabled={!p.working && !hasSendableDraft}
+                disabled={!hasSendableDraft}
                 iconColor={c.white}
-                containerColor={p.working || hasSendableDraft ? c.blue : '#E0E9F7'}
+                containerColor={hasSendableDraft ? c.blue : '#E0E9F7'}
                 theme={{ colors: { surfaceDisabled: '#D6E5FC', onSurfaceDisabled: '#577396' } }}
                 style={s.sendButton}
-                onPress={p.working ? p.onStop : () => send(draft)}
+                onPress={() => send(draft)}
               />
             )}
           </View>
@@ -440,9 +468,14 @@ export default function Workbench(p: Props) {
       </View>
       <Portal>
         <Dialog visible={toolsVisible} onDismiss={() => setToolsVisible(false)} style={s.dialog}>
-          <Dialog.Title>选择聊天工具</Dialog.Title>
+          <Dialog.Title>聊天选项</Dialog.Title>
           <Dialog.ScrollArea style={s.dialogScroll}>
             <ScrollView keyboardShouldPersistTaps="handled">
+              <Drawer.Item label="对话角色" accessibilityLabel={'切换对话角色，当前为' + p.agent.name}
+                icon={materialIcon('person-outline')} right={() => <Text style={s.optionValue}>{p.agent.name}</Text>}
+                onPress={() => { setToolsVisible(false); p.onOpenAgents(); }} />
+              <Drawer.Item label="技能" accessibilityLabel="选择技能" icon={materialIcon('auto-awesome-motion')}
+                onPress={() => { setToolsVisible(false); p.onOpenSkills(); }} />
               <Drawer.Item
                 label="操控手机"
                 accessibilityLabel="操控手机"
@@ -458,16 +491,6 @@ export default function Workbench(p: Props) {
                   p.onDevice();
                 }}
               />
-              {shortcuts.map((tool) => (
-                <Drawer.Item
-                  key={tool.label}
-                  label={tool.label}
-                  accessibilityLabel={tool.label}
-                  icon={materialIcon(tool.glyph)}
-                  disabled={!canSend || !!p.skill || !!draft.trim()}
-                  onPress={() => send(tool.prompt)}
-                />
-              ))}
             </ScrollView>
           </Dialog.ScrollArea>
           <Dialog.Actions>
@@ -488,28 +511,31 @@ const s = StyleSheet.create({
     width: '100%',
     maxWidth: 720,
     alignSelf: 'center',
-    alignItems: 'flex-start',
-    paddingHorizontal: 21,
-    paddingBottom: 24,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 22,
   },
-  welcomeBody: { alignSelf: 'stretch' },
-  hello: { fontSize: 16, lineHeight: 26, fontWeight: '500', marginBottom: 3 },
-  headline: { color: c.ink, fontWeight: '400', letterSpacing: -0.6 },
-  phoneGoal: {
-    width: '100%', maxWidth: 460, alignSelf: 'flex-start', marginTop: 20, marginBottom: 12, borderRadius: 20,
-    backgroundColor: '#DCEAFE', paddingVertical: 17, paddingHorizontal: 15,
-  },
-  phoneGoalRow: { flexDirection: 'row', alignItems: 'center', gap: 12 },
-  phoneDisc: { width: 41, height: 41, alignItems: 'center', justifyContent: 'center', borderRadius: 15, backgroundColor: '#F1F6FF' },
-  phoneTitle: { fontSize: 18, fontWeight: '600', lineHeight: 25, color: '#13365C' },
-  phoneDetail: { fontSize: 13, lineHeight: 19, color: '#365575', marginTop: 2 },
-  suggestions: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, maxWidth: 460 },
-  pill: {
-    borderRadius: 18, paddingHorizontal: 13, minHeight: 50, justifyContent: 'center',
-    backgroundColor: c.white, maxWidth: '100%',
-  },
-  suggestionBody: { flexDirection: 'row', gap: 8, alignItems: 'center' },
-  pillText: { fontSize: 14, lineHeight: 20, fontWeight: '500', color: c.body, flexShrink: 1 },
+  welcomeBody: { alignItems: 'center', gap: 17 },
+  welcomeMark: { width: 54, height: 54, borderRadius: 20, alignItems: 'center', justifyContent: 'center' },
+  headline: { textAlign: 'center', color: c.ink, fontWeight: '400', letterSpacing: -0.6 },
+  activity: { alignItems: 'flex-start' },
+  activityButton: { maxWidth: '100%', borderRadius: 12 },
+  activityHeader: { flexDirection: 'row', alignItems: 'center', gap: 7, minHeight: 44, paddingHorizontal: 2 },
+  activityTitle: { flexShrink: 1, color: c.muted, fontSize: 13, lineHeight: 19, fontWeight: '500' },
+  liveDetail: { color: c.muted, fontSize: 13, lineHeight: 19, paddingLeft: 2, marginBottom: 5 },
+  activityList: { alignSelf: 'stretch', borderLeftWidth: 2, borderLeftColor: '#CBD9EA',
+    paddingLeft: 12, marginLeft: 8, marginBottom: 8, gap: 9 },
+  activityLine: { flexDirection: 'row', alignItems: 'flex-start', gap: 7 },
+  stepName: { fontSize: 13, lineHeight: 19, color: c.body, fontWeight: '500' },
+  stepDetail: { fontSize: 13, lineHeight: 19, color: c.muted },
+  draftCard: { backgroundColor: c.white, borderColor: '#D5DCE6', borderWidth: 1,
+    borderRadius: 16, marginTop: 1, overflow: 'hidden' },
+  draftToggle: { borderRadius: 16 },
+  draftHeader: { flexDirection: 'row', gap: 12, alignItems: 'center', paddingVertical: 13, paddingHorizontal: 14 },
+  draftCaption: { fontSize: 12, lineHeight: 18, color: c.muted },
+  draftTitle: { color: c.ink, fontWeight: '500', fontSize: 16, lineHeight: 24 },
+  draftContent: { borderTopWidth: StyleSheet.hairlineWidth, borderColor: c.line, gap: 10,
+    paddingHorizontal: 16, paddingTop: 11, paddingBottom: 13 },
   byline: { color: c.muted, fontSize: 12, lineHeight: 18, fontWeight: '500' },
   messages: { width: '100%', maxWidth: 720, alignSelf: 'center', padding: 20, paddingTop: 24, gap: 21 },
   userBubble: {
@@ -534,22 +560,18 @@ const s = StyleSheet.create({
     maxWidth: 720,
     alignSelf: 'center',
     backgroundColor: c.surface,
-    paddingTop: 9,
+    paddingHorizontal: 12,
+    paddingTop: 6,
+    paddingBottom: 10,
   },
   composer: {
-    paddingHorizontal: 9,
-    paddingTop: 6,
-    paddingBottom: 13,
-    borderTopLeftRadius: 26,
-    borderTopRightRadius: 26,
+    paddingHorizontal: 6,
+    paddingTop: 3,
+    paddingBottom: 5,
+    borderRadius: 24,
     backgroundColor: c.white,
     borderWidth: 1,
-    borderColor: '#E0E5EB',
-    elevation: 3,
-    shadowColor: '#4D5A69',
-    shadowOpacity: 0.09,
-    shadowOffset: { width: 0, height: -2 },
-    shadowRadius: 7,
+    borderColor: '#D5DCE6',
   },
   input: {
     fontSize: 17,
@@ -571,15 +593,12 @@ const s = StyleSheet.create({
   clearSkill: { margin: 0, width: 34, height: 34 },
   toolbar: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', columnGap: 2, rowGap: 2, paddingHorizontal: 3 },
   toolbarSpace: { flexGrow: 1 },
-  agentPill: { borderRadius: 24, maxWidth: '43%', overflow: 'hidden', backgroundColor: '#EDF2F8' },
-  agentInner: { minHeight: 39, paddingHorizontal: 7, flexDirection: 'row', gap: 4, alignItems: 'center', justifyContent: 'center' },
-  controlText: { fontSize: 13, fontWeight: '500', color: c.body, flexShrink: 1 },
-  skillsButton: { borderRadius: 20, paddingHorizontal: 7, justifyContent: 'center', minHeight: 40 },
-  toolButton: { margin: 0, width: 35, height: 40 },
-  mode: { borderRadius: 18, minHeight: 38, justifyContent: 'center', alignItems: 'center', paddingHorizontal: 5, maxWidth: '26%' },
-  modeIcon: { width: 36, paddingHorizontal: 0 },
-  modelLabel: { fontSize: 12, color: c.muted },
-  sendButton: { width: 42, height: 42, borderRadius: 21, margin: 0, marginLeft: 2 },
+  roleButton: { maxWidth: '24%', paddingHorizontal: 4, justifyContent: 'center', minHeight: 42, borderRadius: 14 },
+  toolButton: { margin: 0, width: 44, height: 44 },
+  mode: { borderRadius: 18, minWidth: 42, minHeight: 44, justifyContent: 'center', alignItems: 'center', paddingHorizontal: 6, maxWidth: '36%' },
+  modelLabel: { fontSize: 12, color: c.muted, flexShrink: 1 },
+  optionValue: { fontSize: 13, color: c.muted, paddingRight: 12 },
+  sendButton: { width: 44, height: 44, borderRadius: 22, margin: 0, marginLeft: 3 },
   dialog: { maxWidth: 380, maxHeight: '84%', width: '88%', alignSelf: 'center', marginHorizontal: 0 },
   dialogScroll: { paddingHorizontal: 8, paddingBottom: 6, borderTopWidth: 0, borderBottomWidth: 0 },
 });

@@ -1,3 +1,5 @@
+import type { DeviceApp } from './deviceControl';
+
 // Opening the goal editor has no device effect. Launch requires the user's choice
 // of an installed app and an explicit start in that editor.
 export function phoneGoalRequest(input: string): { goal: string; app?: string } | null {
@@ -51,4 +53,22 @@ export async function resolvePhoneGoalRequest(input: string, listApps?: () => Pr
     const matches = installed.filter(item => item.label.trim().toLowerCase() === app.toLowerCase());
     return matches.length === 1 ? { goal, app: matches[0].label } : null;
   } catch { return null; }
+}
+
+const commonApps = [
+  { labels: ['时钟', '時鐘', 'clock', 'desk clock', 'google clock'],
+    packages: ['com.google.android.deskclock', 'com.android.deskclock', 'com.sec.android.app.clockpackage'] },
+  { labels: ['计算器', '計算器', '計算機', 'calculator'],
+    packages: ['com.android.calculator2', 'com.google.android.calculator'] },
+];
+const normalize = (name: string) => name.trim().normalize('NFKC').toLowerCase();
+
+export function matchPhoneApps(apps: DeviceApp[], name: string): DeviceApp[] {
+  const wanted = normalize(name);
+  if (!wanted) return [];
+  const byPackage = apps.filter(app => normalize(app.packageName) === wanted);
+  if (byPackage.length) return byPackage;
+  const family = commonApps.find(group => group.labels.includes(wanted));
+  return apps.filter(app => normalize(app.label) === wanted ||
+    (family && (family.labels.includes(normalize(app.label)) || family.packages.includes(app.packageName))));
 }

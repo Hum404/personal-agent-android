@@ -2,33 +2,11 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
 import { Platform } from 'react-native';
 
-import { isAgentAction } from './engine';
-import { isCustomAgent, isCustomSkill, type AgentId, type CustomAgent, type CustomSkill } from './agentSkills';
+import { isChatDraft, restoreConversation, type Conversation } from './chatTaskTypes';
+import { isCustomAgent, isCustomSkill, type CustomAgent, type CustomSkill } from './agentSkills';
 import { localPreferences, readModelPreferences, type ModelPreferences } from './modelPreferences';
-import type { AgentAction } from './engine';
 
-export type ActionStatus = 'pending' | 'cancelled' | 'opened' | 'started' |
-  'saved' | 'saveUnconfirmed' | 'draftOpened' | 'previewed' | 'externalOpened' | 'previewedAndExternal';
-
-export type StoredMessage = {
-  id: string;
-  role: 'user' | 'assistant';
-  text: string;
-  action?: AgentAction;
-  subscriptionError?: boolean;
-  actionStatus?: ActionStatus;
-  agentId?: AgentId;
-  agentName?: string;
-  skillName?: string;
-};
-
-export type Conversation = {
-  id: string;
-  title: string;
-  updatedAt: number;
-  messages: StoredMessage[];
-  agentId?: AgentId;
-};
+export type { ActionStatus, StoredMessage, Conversation } from './chatTaskTypes';
 
 export type AgentLibrary = { agents: CustomAgent[]; skills: CustomSkill[] };
 const libraryKey = 'ada.agent-library.v1';
@@ -57,11 +35,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function isAgentId(value: unknown): value is AgentId {
-  return value === 'ada' || value === 'planner' || value === 'writer' ||
-    (typeof value === 'string' && value.startsWith('custom-agent-') && value.length > 'custom-agent-'.length);
-}
-
 async function readLibrary(): Promise<AgentLibrary> {
   const snapshot = await AsyncStorage.getItem(libraryKey);
   if (snapshot === null) return { agents: [], skills: [] };
@@ -87,68 +60,6 @@ export function updateAgentLibrary(change: (library: AgentLibrary) => AgentLibra
   });
 }
 
-function readActionStatus(action: AgentAction, status: unknown): ActionStatus {
-  if (status === 'pending' || status === 'cancelled') return status;
-  // Builds through 1.4 stored every successful handoff as "done".
-  switch (action.type) {
-    case 'calendar':
-      if (status === 'done' || status === 'draftOpened') return 'draftOpened';
-      if (status === 'saved' || status === 'saveUnconfirmed') return status;
-      break;
-    case 'maps':
-    case 'search':
-      if (status === 'done' || status === 'externalOpened') return 'externalOpened';
-      if (status === 'previewed' || status === 'previewedAndExternal') return status;
-      break;
-    case 'device':
-      if (action.steps.length) return status === 'done' || status === 'started' ? 'started' : 'cancelled';
-      return status === 'done' || status === 'opened' ? 'opened' : 'cancelled';
-    case 'settings':
-    case 'dial':
-      if (status === 'done' || status === 'opened') return 'opened';
-  }
-  return 'cancelled';
-}
-
-function readMessage(value: unknown): StoredMessage | null {
-  if (
-    !isRecord(value) ||
-    typeof value.id !== 'string' ||
-    (value.role !== 'user' && value.role !== 'assistant') ||
-    typeof value.text !== 'string'
-  ) {
-    return null;
-  }
-  const message: StoredMessage = { id: value.id, role: value.role, text: value.text };
-  if (isAgentId(value.agentId)) message.agentId = value.agentId;
-  if (typeof value.agentName === 'string') message.agentName = value.agentName;
-  if (typeof value.skillName === 'string') message.skillName = value.skillName;
-  if (value.role === 'assistant' && value.subscriptionError === true) message.subscriptionError = true;
-  if (value.role === 'assistant' && isAgentAction(value.action)) {
-    message.action = value.action;
-    message.actionStatus = readActionStatus(value.action, value.actionStatus);
-  }
-  return message;
-}
-
-function readConversation(value: unknown): Conversation | null {
-  if (
-    !isRecord(value) ||
-    typeof value.id !== 'string' ||
-    typeof value.title !== 'string' ||
-    typeof value.updatedAt !== 'number' ||
-    !Number.isFinite(value.updatedAt) ||
-    !Array.isArray(value.messages)
-  ) {
-    return null;
-  }
-  const messages = value.messages
-    .map(readMessage)
-    .filter((message): message is StoredMessage => message !== null);
-  return { id: value.id, title: value.title, updatedAt: value.updatedAt, messages,
-    ...(isAgentId(value.agentId) ? { agentId: value.agentId } : {}) };
-}
-
 export function loadConversations(): Promise<Conversation[]> {
   return queueConversation(async () => {
     const snapshot = await AsyncStorage.getItem(conversationKey);
@@ -160,11 +71,14 @@ export function loadConversations(): Promise<Conversation[]> {
       throw new Error('本机对话记录格式有误，无法读取。');
     }
     if (!Array.isArray(value)) throw new Error('本机对话记录格式有误，无法读取。');
-    return value.map(readConversation).filter((chat): chat is Conversation => chat !== null);
+    return value.map(restoreConversation).filter((chat): chat is Conversation => chat !== null);
   });
 }
 
 export function saveConversations(conversations: Conversation[]): Promise<void> {
+  if (conversations.some(c => c.workspace?.draft !== undefined && !isChatDraft(c.workspace.draft))) {
+    return Promise.reject(new Error('文稿超出保存范围或修订号无效。'));
+  }
   const snapshot = JSON.stringify(conversations);
   return queueConversation(() => AsyncStorage.setItem(conversationKey, snapshot));
 }

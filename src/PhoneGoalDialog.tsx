@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AppState, FlatList, Keyboard, Platform, ScrollView, StyleSheet, useWindowDimensions, View } from 'react-native';
 import { Button, Dialog, Portal, RadioButton, Text, TextInput, TouchableRipple } from 'react-native-paper';
 import { deviceControl, type DeviceApp, type DeviceTaskStatus } from './deviceControl';
+import { matchPhoneApps } from './phoneGoalIntent';
 import { colors as c, materialIcon } from './theme';
 
 type Props = {
@@ -15,28 +16,10 @@ type Props = {
 };
 
 const clockGoal = '在时钟里启动秒表';
-const commonApps = [
-  {
-    labels: ['时钟', '時鐘', 'clock', 'desk clock'],
-    packages: ['com.google.android.deskclock', 'com.android.deskclock', 'com.sec.android.app.clockpackage'],
-  },
-  {
-    labels: ['计算器', '計算器', '計算機', 'calculator'],
-    packages: ['com.android.calculator2', 'com.google.android.calculator'],
-  },
-];
 function normalized(text: string) { return text.trim().toLowerCase(); }
 
 function matchApp(apps: DeviceApp[], name: string): DeviceApp | null {
-  const target = normalized(name);
-  if (!target) return null;
-  const byPackage = apps.find(app => normalized(app.packageName) === target);
-  if (byPackage) return byPackage;
-  const family = commonApps.find(family => family.labels.includes(target));
-  const matches = apps.filter(app => {
-    const label = normalized(app.label);
-    return label === target || (family && (family.labels.includes(label) || family.packages.includes(app.packageName)));
-  });
+  const matches = matchPhoneApps(apps, name);
   return matches.length === 1 ? matches[0] : null;
 }
 
