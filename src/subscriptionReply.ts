@@ -1,5 +1,6 @@
+import type { SkillContext } from './agentSkills.ts';
 import {
-  decodeReply,
+  decodeReply, planInChat,
   modelInstructions,
   recentMessages,
   type AgentMessage,
@@ -89,11 +90,17 @@ export async function planSubscriptionReply(
   model: string,
   transport: PlanTransport,
   signal?: AbortSignal,
+  context?: SkillContext,
 ): Promise<AgentReply> {
   if (!model.trim()) throw new Error('请选择订阅模型。');
   const latest = messages[messages.length - 1];
   if (latest?.role !== 'user' || !latest.content.trim()) throw new Error('请先输入消息。');
   if (signal?.aborted) throw new Error('请求已取消。');
+  if (context?.skill?.kind === 'offline') {
+    const direct = planInChat(messages, undefined, context);
+    if (direct) return direct;
+  }
+  const history = recentMessages(messages, context);
   const id = Date.now().toString(36) + '-' + (++sequence).toString(36);
   const cancel = () => {
     void transport.cancel(id).catch(() => {});
@@ -101,12 +108,12 @@ export async function planSubscriptionReply(
   signal?.addEventListener('abort', cancel);
   let raw: string;
   try {
-    raw = await transport.reply(model.trim(), modelInstructions(), recentMessages(messages), id);
+    raw = await transport.reply(model.trim(), modelInstructions(context), history, id);
   } catch (error) {
     throw new Error(signal?.aborted ? '请求已取消。' : subscriptionErrorMessage(error));
   } finally {
     signal?.removeEventListener('abort', cancel);
   }
   if (signal?.aborted) throw new Error('请求已取消。');
-  return decodeReply(raw, latest.content);
+  return decodeReply(raw, latest.content, context);
 }

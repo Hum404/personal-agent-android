@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Keyboard,
   KeyboardAvoidingView,
@@ -12,7 +12,6 @@ import {
 } from 'react-native';
 import MaterialIcons from '@expo/vector-icons/MaterialIcons';
 import {
-  ActivityIndicator,
   Button,
   Dialog,
   Drawer,
@@ -22,6 +21,8 @@ import {
   TouchableRipple,
 } from 'react-native-paper';
 import { describeAction } from './actions';
+import { getAgent, getSkill, type AgentId, type AgentProfile, type SkillDefinition } from './agentSkills';
+import { Enter, ThinkingDots, useReducedMotion } from './motion';
 import type { AgentAction } from './engine';
 import type { ActionStatus, Conversation, StoredMessage } from './storage';
 import { colors as c, materialIcon, type Glyph } from './theme';
@@ -55,6 +56,14 @@ const statusLabels: Record<Exclude<ActionStatus, 'pending'>, string> = {
 type Props = {
   chat?: Conversation;
   modelName: string;
+  hasModel: boolean;
+  agent: AgentProfile;
+  agentId: AgentId;
+  skill: SkillDefinition | null;
+  onOpenAgents: () => void;
+  onOpenSkills: () => void;
+  onClearSkill: () => void;
+  onSelectSkill: (skill: SkillDefinition) => void;
   working: boolean;
   actionBusy: ReadonlySet<string>;
   newVersion: number;
@@ -134,14 +143,59 @@ function ActionCard({
   );
 }
 
+const personaStyle = {
+  ada: { ink: '#1959A8', tint: '#DFEBFC', headline: '今天想从哪里开始？' },
+  planner: { ink: '#236453', tint: '#DDF1E9', headline: '今天要安排些什么？' },
+  writer: { ink: '#654187', tint: '#F0E6FA', headline: '今天想写点什么？' },
+};
+const customStyle = { ink: '#705029', tint: '#F8ECD9', headline: '今天想一起完成什么？' };
+function styleFor(id: AgentId) {
+  return id === 'ada' || id === 'planner' || id === 'writer' ? personaStyle[id] : customStyle;
+}
+function StudioGlyph({ name, size, color }: { name: string; size: number; color: string }) {
+  const glyph = Object.prototype.hasOwnProperty.call(MaterialIcons.glyphMap, name)
+    ? name as Glyph : 'auto-awesome';
+  return <MaterialIcons name={glyph} size={size} color={color} accessibilityElementsHidden importantForAccessibility="no" />;
+}
+function Suggestion({ label, icon, onPress, disabled }: {
+  label: string; icon: React.ReactNode; onPress: () => void; disabled: boolean;
+}) {
+  return (
+    <TouchableRipple style={s.pill} accessibilityRole="button" accessibilityLabel={label}
+      disabled={disabled} onPress={onPress} rippleColor="#E0E9F8">
+      <View style={s.suggestionBody}>{icon}<Text style={s.pillText}>{label}</Text></View>
+    </TouchableRipple>
+  );
+}
+
 export default function Workbench(p: Props) {
-  const { width, height } = useWindowDimensions();
+  const { width, height, fontScale } = useWindowDimensions();
   const compact = height < 640 || width < 345;
   const [draft, setDraft] = useState('');
   const [focused, setFocused] = useState(false);
   const [toolsVisible, setToolsVisible] = useState(false);
   const scroll = useRef<ScrollView>(null);
+  const reduced = useReducedMotion();
+  const submittedNewThread = useRef(false);
+  const nearBottom = useRef(true);
+  const count = p.chat?.messages.length ?? 0;
+  const previous = useRef({ id: p.chat?.id, count, agent: p.agentId });
+  const sameThread = previous.current.id === p.chat?.id;
+  const animateAgent = sameThread && previous.current.agent !== p.agentId;
+  const firstNew = sameThread ? previous.current.count
+    : submittedNewThread.current && !previous.current.id ? 0 : count;
+  useLayoutEffect(() => {
+    if (previous.current.id !== p.chat?.id) nearBottom.current = true;
+    previous.current = { id: p.chat?.id, count, agent: p.agentId };
+    submittedNewThread.current = false;
+  }, [p.chat?.id, count, p.agentId]);
+  const persona = styleFor(p.agentId);
+  const showModelName = width >= 485 || (width >= 370 && fontScale <= 1.1 && p.agent.name.length <= 5);
+  const suggestions = p.agentId === 'ada' ? shortcuts.filter(tool => tool.home)
+    : p.agentId === 'planner' ? shortcuts.filter(tool => tool.glyph === 'event' || tool.glyph === 'schedule') : [];
+  const skillSuggestions = p.agent.skillIds.map(id => getSkill(id)).filter((skill): skill is SkillDefinition => !!skill);
   const canSend = p.ready && !p.working;
+  const needsModel = p.skill?.kind === 'model' && !p.hasModel;
   const hasSendableDraft = canSend && draft.trim().length > 0;
   const modelName = p.modelName;
 
@@ -161,7 +215,15 @@ export default function Workbench(p: Props) {
 
   function send(value: string) {
     const text = value.trim();
-    if (!text || !canSend) return;
+    if (!canSend) return;
+    if (needsModel) {
+      Keyboard.dismiss();
+      p.onSettings();
+      return;
+    }
+    if (!text) return;
+    submittedNewThread.current = !p.chat;
+    nearBottom.current = true;
     Keyboard.dismiss();
     setDraft('');
     setToolsVisible(false);
@@ -176,29 +238,34 @@ export default function Workbench(p: Props) {
           ref={scroll}
           keyboardShouldPersistTaps="handled"
           style={s.scroll}
-          onContentSizeChange={() => scroll.current?.scrollToEnd({ animated: false })}
+          onScroll={({ nativeEvent: { layoutMeasurement, contentOffset, contentSize } }) => {
+            nearBottom.current = contentSize.height - layoutMeasurement.height - contentOffset.y < 70;
+          }}
+          scrollEventThrottle={64}
+          onContentSizeChange={() => {
+            if (nearBottom.current) scroll.current?.scrollToEnd({ animated: false });
+          }}
           contentContainerStyle={s.messages}
         >
-          {p.chat.messages.map((message) =>
+          {p.chat.messages.map((message, index) =>
             message.role === 'user' ? (
-              <View key={message.id} style={s.userBubble}>
+              <Enter key={message.id} style={s.userBubble} play={index >= firstNew} reduced={reduced}>
                 <Text selectable style={s.chatText}>
                   {message.text}
                 </Text>
-              </View>
+              </Enter>
             ) : (
-              <View key={message.id} style={s.reply}>
+              <Enter key={message.id} style={s.reply} play={index >= firstNew} reduced={reduced}>
                 <View style={[s.row, { alignItems: 'flex-start', gap: 10 }]}>
-                  <MaterialIcons
-                    name="auto-awesome"
-                    size={24}
-                    color="#4285F4"
-                    accessibilityElementsHidden
-                    importantForAccessibility="no"
-                  />
-                  <Text selectable style={[s.chatText, { flex: 1 }]}>
-                    {message.text}
-                  </Text>
+                  <StudioGlyph name={message.agentId?.startsWith('custom-agent-') ? 'person-outline' : getAgent(message.agentId).icon} size={22} color={styleFor(message.agentId ?? 'ada').ink} />
+                  <View style={{ flex: 1, gap: 3 }}>
+                    {(message.skillName || (message.agentId && message.agentId !== 'ada')) && (
+                      <Text style={s.byline}>
+                        {[message.agentId && message.agentId !== 'ada' ? message.agentName || getAgent(message.agentId).name : '', message.skillName].filter(Boolean).join(' · ')}
+                      </Text>
+                    )}
+                    <Text selectable style={s.chatText}>{message.text}</Text>
+                  </View>
                 </View>
                 {message.subscriptionError && (
                   <Button compact style={{ alignSelf: 'flex-start' }}
@@ -214,13 +281,13 @@ export default function Workbench(p: Props) {
                     onCancel={p.onCancel}
                   />
                 )}
-              </View>
+              </Enter>
             ),
           )}
           {p.working && (
             <View style={[s.row, { gap: 10 }]} accessibilityLiveRegion="polite">
-              <ActivityIndicator size={21} color={c.blue} />
-              <Text style={s.status}>正在思考…</Text>
+              <ThinkingDots reduced={reduced} color={persona.ink} />
+              <Text style={s.status}>{p.agent.name} 正在处理…</Text>
             </View>
           )}
         </ScrollView>
@@ -233,55 +300,51 @@ export default function Workbench(p: Props) {
             { paddingTop: compact ? 22 : Math.min(90, height * 0.09) },
           ]}
         >
-          <Text style={[s.hello, { fontSize: compact ? 18 : 20 }]}>你好</Text>
-          <Text
-            accessibilityRole="header"
-            style={[s.headline, { fontSize: compact ? 28 : 32, lineHeight: compact ? 39 : 45 }]}
-          >
-            今天想从哪里开始？
-          </Text>
-          <View style={[s.suggestions, { marginTop: compact ? 17 : 23 }]}>
-            {shortcuts.filter((tool) => tool.home).map((tool) => (
-              <TouchableRipple
-                key={tool.label}
-                accessibilityRole="button"
-                accessibilityLabel={tool.label}
-                disabled={!canSend}
-                onPress={() => send(tool.prompt)}
-                rippleColor="#DFE8FA"
-                style={[s.pill, tool.glyph === 'calculate' && { backgroundColor: c.lightBlue }]}
-              >
-                <View style={[s.row, { gap: 8 }]}>
-                  <MaterialIcons name={tool.glyph} color={tool.color} size={19} />
-                  <Text style={s.pillText}>{tool.label}</Text>
-                </View>
-              </TouchableRipple>
-            ))}
-            <TouchableRipple
-              accessibilityRole="button"
-              accessibilityLabel="手机操控"
-              disabled={!p.ready}
-              onPress={p.onDevice}
-              rippleColor="#CCE0FD"
-              style={s.pill}
-            >
-              <View style={[s.row, { gap: 8 }]}>
-                <MaterialIcons name="touch-app" color={c.blue} size={19} />
-                <Text style={s.pillText}>手机操控</Text>
-              </View>
-            </TouchableRipple>
-          </View>
+          <Enter key={p.agentId} reduced={reduced} play={animateAgent} style={s.welcomeBody}>
+            <Text style={[s.hello, { color: persona.ink }]}>{p.agentId === 'ada' ? '你好' : p.agent.name}</Text>
+            <Text accessibilityRole="header" style={[s.headline, { fontSize: compact ? 28 : 32, lineHeight: compact ? 38 : 44 }]}>
+              {persona.headline}
+            </Text>
+            <View style={[s.suggestions, { marginTop: compact ? 18 : 24 }]}>
+              {skillSuggestions.slice(0, p.agentId === 'ada' ? 1 : 3).map(skill => (
+                <Suggestion key={skill.id} label={skill.name} disabled={!canSend}
+                  icon={<StudioGlyph name={skill.icon} color={persona.ink} size={21} />}
+                  onPress={() => { Keyboard.dismiss(); p.onSelectSkill(skill); }} />
+              ))}
+              {!p.skill && suggestions.map(tool => (
+                <Suggestion key={tool.label} label={tool.label} disabled={!canSend || !!draft.trim()}
+                  icon={<MaterialIcons name={tool.glyph} color={tool.color} size={21} />}
+                  onPress={() => send(tool.prompt)} />
+              ))}
+              {!p.skill && p.agentId === 'ada' && (
+                <Suggestion label="手机操控" disabled={!p.ready} onPress={p.onDevice}
+                  icon={<MaterialIcons name="touch-app" color={c.blue} size={21} />} />
+              )}
+            </View>
+          </Enter>
         </ScrollView>
       )}
       <View style={s.composeArea}>
         <View style={[s.composer, focused && { borderColor: '#A8C7FA' }]}>
+          {p.skill && (
+            <Enter key={p.skill.id} play={sameThread} reduced={reduced} distance={5} style={s.skillContext}>
+              <View style={s.armed}>
+                <StudioGlyph name={p.skill.icon} color={persona.ink} size={17} />
+                <Text numberOfLines={1} style={[s.armedName, { color: persona.ink }]}>{p.skill.name}</Text>
+                <IconButton accessibilityLabel="取消使用技能" icon={materialIcon('close')} size={16}
+                  style={s.clearSkill} onPress={p.onClearSkill} />
+              </View>
+              {needsModel && <Text style={s.skillHint}>连接模型后即可使用此技能</Text>}
+            </Enter>
+          )}
           <TextInput
             accessibilityLabel="输入指令"
             value={draft}
             onChangeText={setDraft}
             editable={p.ready}
             maxLength={4000}
-            placeholder="问问 Ada"
+            placeholder={p.skill ? p.skill.id === 'checklist' ? '输入待办事项，可用换行分隔' : '输入或粘贴要处理的文字'
+              : '问问' + (p.agentId === 'ada' ? ' Ada' : p.agent.name)}
             placeholderTextColor={c.muted}
             multiline
             onFocus={() => setFocused(true)}
@@ -300,36 +363,37 @@ export default function Workbench(p: Props) {
               }
             }}
           />
-          <View style={[s.row, { paddingHorizontal: 3 }]}>
-            <IconButton
-              icon={materialIcon('add')}
-              size={24}
-              iconColor={c.body}
-              accessibilityLabel="选择聊天工具"
-              disabled={!canSend}
-              onPress={() => {
-                Keyboard.dismiss();
-                setToolsVisible(true);
-              }}
-            />
-            <View style={{ flex: 1 }} />
-            <TouchableRipple
-              accessibilityRole="button"
-              accessibilityLabel={'选择模型，当前为' + modelName}
-              style={s.mode}
-              disabled={!p.ready}
-              onPress={() => {
-                Keyboard.dismiss();
-                p.onSettings();
-              }}
-            >
+          <View style={s.toolbar}>
+            <TouchableRipple accessibilityRole="button" accessibilityLabel={'切换 Agent，当前为' + p.agent.name}
+              disabled={!canSend} onPress={() => { Keyboard.dismiss(); p.onOpenAgents(); }}
+              rippleColor="#D4E2F6" style={[s.agentPill, { backgroundColor: persona.tint }]}>
+              <Enter key={p.agentId} play={animateAgent} reduced={reduced} distance={4} style={s.agentInner}>
+                <StudioGlyph name={p.agent.icon} color={persona.ink} size={17} />
+                <Text numberOfLines={1} style={[s.controlText, { color: persona.ink }]}>{p.agent.name}</Text>
+                <MaterialIcons name="arrow-drop-down" size={16} color={persona.ink} />
+              </Enter>
+            </TouchableRipple>
+            <TouchableRipple accessibilityRole="button" accessibilityLabel="选择技能" disabled={!canSend}
+              onPress={() => { Keyboard.dismiss(); p.onOpenSkills(); }} style={s.skillsButton}>
               <View style={[s.row, { gap: 4 }]}>
-                <Text numberOfLines={1} style={[s.status, { flexShrink: 1 }]}>
-                  {modelName}
-                </Text>
-                <MaterialIcons name="arrow-drop-down" size={16} color={c.body} />
+                <MaterialIcons name="auto-awesome-motion" color={c.body} size={17} />
+                <Text style={s.controlText}>技能</Text>
               </View>
             </TouchableRipple>
+            <IconButton icon={materialIcon('add')} size={20} iconColor={c.body} accessibilityLabel="选择聊天工具"
+              style={s.toolButton} disabled={!canSend || !!p.skill}
+              onPress={() => { Keyboard.dismiss(); setToolsVisible(true); }} />
+            <View style={s.toolbarSpace} />
+            {!needsModel && <TouchableRipple accessibilityRole="button" accessibilityLabel={'选择模型，当前为' + modelName}
+              style={[s.mode, !showModelName && s.modeIcon]} disabled={!p.ready}
+              onPress={() => { Keyboard.dismiss(); p.onSettings(); }}>
+              <View style={[s.row, { gap: 2 }]}>
+                {showModelName ? <>
+                  <Text numberOfLines={1} style={[s.modelLabel, { flexShrink: 1 }]}>{modelName}</Text>
+                  <MaterialIcons name="arrow-drop-down" size={14} color={c.body} />
+                </> : <MaterialIcons name="tune" size={19} color={c.body} />}
+              </View>
+            </TouchableRipple>}
             {p.working ? (
               <IconButton
                 icon={materialIcon('stop')}
@@ -340,6 +404,9 @@ export default function Workbench(p: Props) {
                 style={s.sendButton}
                 onPress={p.onStop}
               />
+            ) : needsModel ? (
+              <Button mode="contained" compact accessibilityLabel="选择模型以使用技能" disabled={!p.ready}
+                onPress={() => { Keyboard.dismiss(); p.onSettings(); }}>选择模型</Button>
             ) : (
               <IconButton
                 icon={materialIcon('arrow-upward')}
@@ -404,17 +471,17 @@ const s = StyleSheet.create({
     paddingHorizontal: 21,
     paddingBottom: 24,
   },
-  hello: { color: c.body, lineHeight: 29, fontWeight: '400' },
+  welcomeBody: { alignSelf: 'stretch' },
+  hello: { fontSize: 16, lineHeight: 26, fontWeight: '500', marginBottom: 3 },
   headline: { color: c.ink, fontWeight: '400', letterSpacing: -0.6 },
-  suggestions: { gap: 8, alignItems: 'flex-start' },
+  suggestions: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, maxWidth: 460 },
   pill: {
-    borderRadius: 28,
-    paddingHorizontal: 15,
-    minHeight: 47,
-    justifyContent: 'center',
-    backgroundColor: c.white,
+    borderRadius: 18, paddingHorizontal: 13, minHeight: 50, justifyContent: 'center',
+    backgroundColor: c.white, maxWidth: '100%',
   },
-  pillText: { fontSize: 14, lineHeight: 20, fontWeight: '500', color: c.body },
+  suggestionBody: { flexDirection: 'row', gap: 8, alignItems: 'center' },
+  pillText: { fontSize: 14, lineHeight: 20, fontWeight: '500', color: c.body, flexShrink: 1 },
+  byline: { color: c.muted, fontSize: 12, lineHeight: 18, fontWeight: '500' },
   messages: { width: '100%', maxWidth: 720, alignSelf: 'center', padding: 20, paddingTop: 24, gap: 21 },
   userBubble: {
     backgroundColor: c.user,
@@ -467,16 +534,23 @@ const s = StyleSheet.create({
     textAlignVertical: 'top',
     ...Platform.select({ web: { outlineStyle: 'none' } as object }),
   },
-  mode: {
-    maxWidth: '60%',
-    flexShrink: 1,
-    borderColor: c.line,
-    borderWidth: 1,
-    borderRadius: 22,
-    paddingHorizontal: 12,
-    paddingVertical: 8,
-  },
-  sendButton: { width: 42, height: 42, borderRadius: 21, margin: 2, marginLeft: 7 },
+  skillContext: { alignItems: 'center', flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginLeft: 7, marginTop: 5 },
+  skillHint: { fontSize: 12, color: c.muted, flexShrink: 1 },
+  armed: { maxWidth: '94%', flexDirection: 'row',
+    alignItems: 'center', gap: 6, backgroundColor: '#EDF2FA', borderRadius: 12, paddingLeft: 10 },
+  armedName: { flexShrink: 1, fontSize: 13, fontWeight: '500' },
+  clearSkill: { margin: 0, width: 34, height: 34 },
+  toolbar: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', columnGap: 2, rowGap: 2, paddingHorizontal: 3 },
+  toolbarSpace: { flexGrow: 1 },
+  agentPill: { borderRadius: 24, maxWidth: '39%', paddingHorizontal: 9, minHeight: 39, justifyContent: 'center' },
+  agentInner: { flexDirection: 'row', gap: 4, alignItems: 'center' },
+  controlText: { fontSize: 13, fontWeight: '500', color: c.body, flexShrink: 1 },
+  skillsButton: { borderRadius: 20, paddingHorizontal: 7, justifyContent: 'center', minHeight: 40 },
+  toolButton: { margin: 0, width: 35, height: 40 },
+  mode: { borderRadius: 18, minHeight: 38, justifyContent: 'center', alignItems: 'center', paddingHorizontal: 5, maxWidth: '26%' },
+  modeIcon: { width: 36, paddingHorizontal: 0 },
+  modelLabel: { fontSize: 12, color: c.muted },
+  sendButton: { width: 42, height: 42, borderRadius: 21, margin: 0, marginLeft: 2 },
   dialog: { maxWidth: 380, maxHeight: '84%', width: '88%', alignSelf: 'center', marginHorizontal: 0 },
   dialogScroll: { paddingHorizontal: 8, paddingBottom: 6, borderTopWidth: 0, borderBottomWidth: 0 },
 });

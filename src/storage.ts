@@ -3,6 +3,7 @@ import * as SecureStore from 'expo-secure-store';
 import { Platform } from 'react-native';
 
 import { isAgentAction } from './engine';
+import { isCustomAgent, isCustomSkill, type AgentId, type CustomAgent, type CustomSkill } from './agentSkills';
 import { localPreferences, readModelPreferences, type ModelPreferences } from './modelPreferences';
 import type { AgentAction } from './engine';
 
@@ -16,6 +17,9 @@ export type StoredMessage = {
   action?: AgentAction;
   subscriptionError?: boolean;
   actionStatus?: ActionStatus;
+  agentId?: AgentId;
+  agentName?: string;
+  skillName?: string;
 };
 
 export type Conversation = {
@@ -23,8 +27,11 @@ export type Conversation = {
   title: string;
   updatedAt: number;
   messages: StoredMessage[];
+  agentId?: AgentId;
 };
 
+export type AgentLibrary = { agents: CustomAgent[]; skills: CustomSkill[] };
+const libraryKey = 'ada.agent-library.v1';
 const conversationKey = 'personal-agent.conversations.v1';
 const modelKey = 'personal-agent.model.v1';
 let webModel = localPreferences;
@@ -44,9 +51,40 @@ function storageQueue() {
 
 const queueConversation = storageQueue();
 const queueModel = storageQueue();
+const queueLibrary = storageQueue();
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isAgentId(value: unknown): value is AgentId {
+  return value === 'ada' || value === 'planner' || value === 'writer' ||
+    (typeof value === 'string' && value.startsWith('custom-agent-') && value.length > 'custom-agent-'.length);
+}
+
+async function readLibrary(): Promise<AgentLibrary> {
+  const snapshot = await AsyncStorage.getItem(libraryKey);
+  if (snapshot === null) return { agents: [], skills: [] };
+  const raw: unknown = JSON.parse(snapshot);
+  if (!isRecord(raw) || !Array.isArray(raw.agents) || !raw.agents.every(isCustomAgent) ||
+      !Array.isArray(raw.skills) || !raw.skills.every(isCustomSkill)) {
+    throw new Error('无法读取本机保存的 Agent 和技能。');
+  }
+  return { agents: raw.agents, skills: raw.skills };
+}
+
+export const loadAgentLibrary = () => queueLibrary(readLibrary);
+
+// Serialize read-modify-write so an editor retry cannot overwrite a different saved item.
+export function updateAgentLibrary(change: (library: AgentLibrary) => AgentLibrary): Promise<AgentLibrary> {
+  return queueLibrary(async () => {
+    const next = change(await readLibrary());
+    if (!next.agents.every(isCustomAgent) || !next.skills.every(isCustomSkill)) {
+      throw new Error('请核对名称和指令后重新保存。');
+    }
+    await AsyncStorage.setItem(libraryKey, JSON.stringify(next));
+    return next;
+  });
 }
 
 function readActionStatus(action: AgentAction, status: unknown): ActionStatus {
@@ -82,6 +120,9 @@ function readMessage(value: unknown): StoredMessage | null {
     return null;
   }
   const message: StoredMessage = { id: value.id, role: value.role, text: value.text };
+  if (isAgentId(value.agentId)) message.agentId = value.agentId;
+  if (typeof value.agentName === 'string') message.agentName = value.agentName;
+  if (typeof value.skillName === 'string') message.skillName = value.skillName;
   if (value.role === 'assistant' && value.subscriptionError === true) message.subscriptionError = true;
   if (value.role === 'assistant' && isAgentAction(value.action)) {
     message.action = value.action;
@@ -104,7 +145,8 @@ function readConversation(value: unknown): Conversation | null {
   const messages = value.messages
     .map(readMessage)
     .filter((message): message is StoredMessage => message !== null);
-  return { id: value.id, title: value.title, updatedAt: value.updatedAt, messages };
+  return { id: value.id, title: value.title, updatedAt: value.updatedAt, messages,
+    ...(isAgentId(value.agentId) ? { agentId: value.agentId } : {}) };
 }
 
 export function loadConversations(): Promise<Conversation[]> {

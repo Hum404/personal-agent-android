@@ -20,6 +20,11 @@ import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
 
 import Workbench from './src/Workbench';
+import AgentStudio from './src/AgentStudio';
+import { useReducedMotion } from './src/motion';
+import {
+  getAgent, getSkill, type AgentId, type CustomAgent, type CustomSkill, type SkillDefinition,
+} from './src/agentSkills';
 import DeviceTaskDialog from './src/DeviceTaskDialog';
 import type { DeviceApp } from './src/deviceControl';
 import { CalendarSaveDialog } from './src/CalendarSaveDialog';
@@ -34,12 +39,15 @@ import { chatGpt, supportsChatGpt } from './src/chatGpt';
 import { planSubscriptionReply } from './src/subscriptionReply';
 import {
   loadConversations,
+  loadAgentLibrary,
+  updateAgentLibrary,
   loadModelPreferences,
   saveConversations,
   saveModelPreferences,
   type Conversation,
   type ActionStatus,
   type StoredMessage,
+  type AgentLibrary,
 } from './src/storage';
 
 type Routes = { Workbench: undefined; History: undefined; Settings: undefined };
@@ -59,6 +67,11 @@ const Stack = createNativeStackNavigator<Routes>();
 const nav = createNavigationContainerRef<Routes>();
 const titles = { Workbench: 'Ada', History: '对话记录', Settings: '模型设置' };
 const makeId = () => Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+function replaceItem<T extends { id: string }>(items: T[], next: T): T[] {
+  return items.some((item) => item.id === next.id)
+    ? items.map((item) => item.id === next.id ? next : item)
+    : [...items, next];
+}
 
 function Header({
   page,
@@ -104,8 +117,12 @@ function Header({
   );
 }
 
-function Shell() {
+function Shell({ reducedMotion }: { reducedMotion: boolean }) {
   const [menuOpen, setMenuOpen] = useState(false);
+  const [studio, setStudio] = useState<'agents' | 'skills' | null>(null);
+  const [library, setLibrary] = useState<AgentLibrary>({ agents: [], skills: [] });
+  const [newChatAgent, setNewChatAgent] = useState<AgentId>('ada');
+  const [skillId, setSkillId] = useState<string | null>(null);
   const [review, setReview] = useState<Review | null>(null);
   const reviewRef = useRef<Review | null>(null);
   const [chats, setChats] = useState<Conversation[]>([]);
@@ -124,7 +141,7 @@ function Shell() {
   const [, rerender] = useState(0);
   useEffect(() => {
     let live = true;
-    Promise.allSettled([loadConversations(), loadModelPreferences()]).then(([history, profile]) => {
+    Promise.allSettled([loadConversations(), loadModelPreferences(), loadAgentLibrary()]).then(([history, profile, savedLibrary]) => {
       if (!live) return;
       if (history.status === 'fulfilled') {
         historyReadable.current = true;
@@ -132,10 +149,13 @@ function Shell() {
         setChats(history.value);
       }
       if (profile.status === 'fulfilled') setPreferences(profile.value);
+      if (savedLibrary.status === 'fulfilled') setLibrary(savedLibrary.value);
       if (history.status === 'rejected') {
         setError('未能读取对话记录，新对话将暂存在本次会话中。');
       } else if (profile.status === 'rejected') {
         setError('未能读取模型配置，当前使用本地模式。');
+      } else if (savedLibrary.status === 'rejected') {
+        setError('未能读取自建 Agent 和技能，内置选项仍可使用。');
       }
       setReady(true);
     });
@@ -157,6 +177,8 @@ function Shell() {
     }
   }, [applyChange]);
   function selectChat(id: string | null) {
+    if (activeRef.current !== id || id === null) setSkillId(null);
+    if (id === null) setNewChatAgent('ada');
     activeRef.current = id;
     setActive(id);
   }
@@ -178,7 +200,7 @@ function Shell() {
   }
   useEffect(() => {
     const listener = BackHandler.addEventListener('hardwareBackPress', () => {
-      if (reviewRef.current) return false;
+      if (reviewRef.current || studio) return false;
       if (menuOpen) {
         setMenuOpen(false);
         return true;
@@ -190,12 +212,54 @@ function Shell() {
       return false;
     });
     return () => listener.remove();
-  }, [menuOpen]);
+  }, [menuOpen, studio]);
   const chat = chats.find((v) => v.id === active);
+  const agent = getAgent(chat ? chat.agentId : newChatAgent, library.agents);
+  const skill = skillId ? getSkill(skillId, library.skills) ?? null : null;
   const updateChat = (id: string, fn: (v: Conversation) => Conversation) =>
     mutate((old) => old.map((v) => (v.id === id ? fn(v) : v)));
   const append = (id: string, msg: StoredMessage) =>
     updateChat(id, (v) => ({ ...v, updatedAt: Date.now(), messages: [...v.messages, msg] }));
+
+  function openStudio(tab: 'agents' | 'skills') {
+    if (!ready || reviewRef.current || (active && requests.current.has(active))) return;
+    Keyboard.dismiss();
+    setMenuOpen(false);
+    setStudio(tab);
+  }
+  function selectAgent(id: AgentId) {
+    if (agent.id !== id) {
+      setSkillId(null);
+      if (active) updateChat(active, (item) => ({ ...item, agentId: id }));
+      else setNewChatAgent(id);
+    }
+    setStudio(null);
+  }
+  function selectSkill(next: SkillDefinition) {
+    setSkillId(next.id);
+    setStudio(null);
+  }
+  async function saveCustom(skill: CustomSkill) {
+    setLibrary(await updateAgentLibrary((old) => ({
+      ...old, skills: replaceItem(old.skills, skill),
+    })));
+  }
+  async function deleteCustom(id: string) {
+    setLibrary(await updateAgentLibrary((old) => ({ ...old, skills: old.skills.filter((s) => s.id !== id) })));
+    setSkillId((current) => current === id ? null : current);
+  }
+  async function saveAgent(profile: CustomAgent) {
+    setLibrary(await updateAgentLibrary((old) => ({
+      ...old, agents: replaceItem(old.agents, profile),
+    })));
+  }
+  async function deleteAgent(id: AgentId) {
+    setLibrary(await updateAgentLibrary((old) => ({ ...old, agents: old.agents.filter((a) => a.id !== id) })));
+    setNewChatAgent((current) => current === id ? 'ada' : current);
+    if (chatsRef.current.some((item) => item.agentId === id)) {
+      mutate((old) => old.map((item) => item.agentId === id ? { ...item, agentId: 'ada' } : item));
+    }
+  }
   async function send(value: string) {
     const prompt = value.trim();
     if (!ready || !prompt) return;
@@ -205,8 +269,12 @@ function Shell() {
     const ctrl = new AbortController();
     requests.current.set(id, ctrl);
     rerender((v) => v + 1);
-    const input: StoredMessage = { role: 'user', id: makeId(), text: prompt };
-    const cancelling = /^(?:取消|算了|不用了|停止|cancel)[。！!]?$/i.test(prompt);
+    const sender = getAgent(current ? current.agentId : newChatAgent, library.agents);
+    const context = { agentId: sender.id, agent: sender, skill };
+    const attribution = { agentId: sender.id, agentName: sender.name, ...(skill ? { skillName: skill.name } : {}) };
+    setSkillId(null);
+    const input: StoredMessage = { role: 'user', id: makeId(), text: prompt, ...attribution };
+    const cancelling = !skill && /^(?:取消|算了|不用了|停止|cancel)[。！!]?$/i.test(prompt);
     const previous = (current?.messages || []).map((m) =>
       cancelling && m.actionStatus === 'pending' && !locked.current.has(m.id)
         ? { ...m, actionStatus: 'cancelled' as const }
@@ -215,6 +283,7 @@ function Shell() {
     const messages = [...previous, input];
     const updated: Conversation = {
       id,
+      agentId: sender.id,
       title: current?.title || Array.from(prompt).slice(0, 34).join(''),
       updatedAt: Date.now(),
       messages,
@@ -236,7 +305,7 @@ function Shell() {
       const inChat = cancelling ? {
         text: previous.some((m, i) => m.actionStatus !== current?.messages[i].actionStatus)
           ? '已取消这段对话中待确认的操作。' : '当前没有待取消的操作。',
-      } : planInChat(history);
+      } : planInChat(history, undefined, context);
       if (inChat) {
         result = inChat;
       } else if (subscription) {
@@ -245,17 +314,19 @@ function Shell() {
           subscription.model,
           chatGpt.forAccount(subscription.accountId),
           ctrl.signal,
+          context,
         );
       } else if (config && isClaudeEndpoint(config.baseUrl)) {
-        result = await planClaudeReply(history, config, ctrl.signal);
+        result = await planClaudeReply(history, config, ctrl.signal, context);
       } else {
-        result = await planReply(history, config, ctrl.signal);
+        result = await planReply(history, config, ctrl.signal, context);
       }
       if (!ctrl.signal.aborted)
         append(id, {
           id: makeId(),
           role: 'assistant',
           text: result.text,
+          ...attribution,
           ...(result.action ? { action: result.action, actionStatus: 'pending' as const } : {}),
         });
     } catch (e) {
@@ -264,6 +335,7 @@ function Shell() {
           id: makeId(),
           role: 'assistant',
           text: e instanceof Error ? e.message : '请求失败，请重试。',
+          ...attribution,
           ...(subscription ? { subscriptionError: true } : {}),
         });
     } finally {
@@ -395,6 +467,7 @@ function Shell() {
         <Stack.Navigator
           initialRouteName="Workbench"
           screenOptions={({ route }) => ({
+            animation: reducedMotion ? 'none' : 'default',
             contentStyle: { backgroundColor: colors.surface },
             header: () => (
               <Header
@@ -413,6 +486,14 @@ function Shell() {
             {() => (
               <Workbench
                 chat={chat}
+                agent={agent}
+                agentId={agent.id}
+                skill={skill}
+                hasModel={!!(subscription || config)}
+                onOpenAgents={() => openStudio('agents')}
+                onOpenSkills={() => openStudio('skills')}
+                onSelectSkill={selectSkill}
+                onClearSkill={() => setSkillId(null)}
                 modelName={
                   subscription ? 'ChatGPT 订阅 · ' + subscription.model : config?.model || '本地助手'
                 }
@@ -492,6 +573,11 @@ function Shell() {
           </Dialog.Actions>
         </Dialog>
       </Portal>
+      <AgentStudio visible={studio !== null} initialTab={studio ?? 'agents'}
+        agentId={agent.id} customAgents={library.agents} customSkills={library.skills}
+        onSelectAgent={selectAgent} onSelectSkill={selectSkill}
+        onSaveCustom={saveCustom} onDeleteCustom={deleteCustom}
+        onSaveAgent={saveAgent} onDeleteAgent={deleteAgent} onDismiss={() => setStudio(null)} />
       {review && (!review.action || review.action.type === 'device') && (
         <DeviceTaskDialog action={review.action} onStarted={(app) => deviceStarted(review, app)}
           onDismiss={() => closeReview(review)} />
@@ -525,13 +611,16 @@ function Shell() {
 
 export default function App() {
   const { width } = useWindowDimensions();
+  const reducedMotion = useReducedMotion();
+  const theme = React.useMemo(() => reducedMotion
+    ? { ...paperTheme, animation: { ...paperTheme.animation, scale: 0 } } : paperTheme, [reducedMotion]);
   return (
     <SafeAreaProvider>
       <SafeAreaView style={styles.safe} edges={['top', 'bottom', 'left', 'right']}>
         <StatusBar style="dark" />
         <View style={[styles.frame, width > 580 && styles.wideFrame]}>
-          <PaperProvider theme={paperTheme}>
-            <Shell />
+          <PaperProvider theme={theme}>
+            <Shell reducedMotion={reducedMotion} />
           </PaperProvider>
         </View>
       </SafeAreaView>

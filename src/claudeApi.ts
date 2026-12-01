@@ -1,5 +1,6 @@
+import type { SkillContext } from './agentSkills.ts';
 import {
-  decodeReply, modelInstructions, recentMessages, validateModelConfig, validateModelKey,
+  decodeReply, planInChat, modelInstructions, recentMessages, validateModelConfig, validateModelKey,
   type AgentMessage, type AgentReply, type ModelConfig,
 } from './engine.ts';
 import { normalizeModelIds } from './publicModelCatalog.ts';
@@ -107,18 +108,23 @@ export async function getClaudeModels(apiKey: string, signal?: AbortSignal): Pro
 }
 
 export async function planClaudeReply(
-  messages: AgentMessage[], config: ModelConfig, signal?: AbortSignal,
+  messages: AgentMessage[], config: ModelConfig, signal?: AbortSignal, context?: SkillContext,
 ): Promise<AgentReply> {
   if (!isClaudeEndpoint(config.baseUrl)) throw new Error('请使用 Claude 官方 API 服务地址。');
   validateModelConfig(config);
-  const history = recentMessages(messages);
+  if (signal?.aborted) throw new Error('请求已取消。');
+  if (context?.skill?.kind === 'offline') {
+    const direct = planInChat(messages, undefined, context);
+    if (direct) return direct;
+  }
+  const history = recentMessages(messages, context);
   const firstUser = history.findIndex(message => message.role === 'user');
   if (firstUser < 0 || history[history.length - 1].role !== 'user') throw new Error('请先输入一条消息。');
   return withDeadline(60_000, signal, async activeSignal => {
     const result = await requestJson(origin + '/v1/messages', config.apiKey, activeSignal, {
       model: config.model.trim(),
       max_tokens: 2048,
-      system: modelInstructions(),
+      system: modelInstructions(context),
       messages: history.slice(firstUser),
     });
     if (result.type !== 'message' || result.role !== 'assistant') throw new Error('Claude API 返回了无效的消息。');
@@ -132,6 +138,6 @@ export async function planClaudeReply(
     const text = result.content.flatMap(part =>
       isObject(part) && part.type === 'text' && typeof part.text === 'string' ? [part.text] : [],
     ).join('');
-    return decodeReply(text, messages[messages.length - 1].content);
+    return decodeReply(text, messages[messages.length - 1].content, context);
   });
 }
