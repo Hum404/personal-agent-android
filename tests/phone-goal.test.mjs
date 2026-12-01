@@ -122,6 +122,42 @@ test('native overlay stop cancels an outstanding provider request without resumi
   assert.equal(g.calls.filter(c=>c[0]==='stop').length,1);
 });
 
+test('unverified navigation names the selected goal, progress and eligible controls without echoing screen data', async () => {
+  const f = fixture(ready('home',item('unsafe','user@example.test')));
+  const empty = await f.run();
+  assert.equal(empty.status,'unverified');
+  assert.match(empty.message,/Clock.*秒表/); assert.match(empty.message,/没有可用于此任务的控件/);
+  assert.doesNotMatch(empty.message,/example.test/);
+  assert.ok(!f.calls.some(([op])=>op==='finish'));
+  const g = fixture();
+  g.bridge.applyGoal = async()=>{g.set(ready('after',item('home','Home',{selected:true})));return true;};
+  const blocked = await g.run({shareControls:true,modelPlanner:async({items})=>
+    items.some(i=>i.id==='sw') ? tap('sw') : {kind:'stop',reason:'untrusted-model-text'}});
+  assert.equal(blocked.status,'unverified'); assert.match(blocked.message,/已执行 1 步/);
+  assert.match(blocked.message,/1 个可用于此任务的控件/); assert.doesNotMatch(blocked.message,/untrusted-model-text/);
+});
+
+test('foreground and accessibility interruptions retain their trusted reasons across asynchronous planning', async () => {
+  for (const [message,expected] of [
+    ['已离开目标应用或打开其他窗口，导航已停止。',/前台窗口已经切换/],
+    ['辅助功能服务已断开。',/无障碍服务已断开/],
+  ]) {
+    const f=fixture(); let reads=0;
+    f.bridge.observeGoal=async()=>{await tick();return reads++ ? {...stopped,message} : initial;};
+    const run=await f.run({shareControls:true,modelPlanner:async(_input,signal)=>new Promise((_,reject)=>{
+      signal.addEventListener('abort',()=>reject(new Error('provider-private')),{once:true});
+    })});
+    assert.equal(run.status,'stopped'); assert.match(run.message,expected);
+    assert.match(run.message,/Clock.*秒表/); assert.doesNotMatch(run.message,/provider-private/);
+  }
+  const h=fixture();
+  h.bridge.startGoalTask=async()=>{throw new Error('java.lang.IllegalStateException: 请先解锁手机。');};
+  assert.match((await h.run()).message,/锁屏/);
+  h.bridge.startGoalTask=async()=>{throw new Error('provider-private:password');};
+  const failed = await h.run();
+  assert.match(failed.message,/没有建立目标应用的导航会话/); assert.doesNotMatch(failed.message,/private|password/);
+});
+
 test('caps per-session actions, returns safely if the native target never settles', async () => {
   const f=fixture();let i=0;
   const next=()=>ready(String(i),item('scroll','List',{clickable:false,scrollable:true}),...[

@@ -1,3 +1,4 @@
+import { parseBrowseGoal, runBrowsePhoneGoal, type BrowseCheckpoint, type BrowseItem, type BrowseMode } from './browsePhoneGoal.ts';
 import {
   interactiveCheckOnly, interactiveCommandAllowed, interactiveItems, satisfiedToggle, validInteractiveGoal,
   verifyInteractiveEvidence, verifyObservedEvidence, type InteractiveItem,
@@ -22,11 +23,12 @@ export type GoalObservation = {
   message?: string;
 };
 
-export type GoalMode = 'navigate' | 'startStopwatch' | 'pauseStopwatch' | 'interactive';
+export type GoalMode = 'navigate' | 'startStopwatch' | 'pauseStopwatch' | 'interactive' | BrowseMode;
 
 export type GoalBridge = {
   startGoalTask(packageName: string, mode: GoalMode, target: string): Promise<string>;
-  observeGoal(sessionId: string): Promise<GoalObservation>;
+  resumeVisibleGoalTask?(packageName: string, mode: BrowseMode, target: string): Promise<string>;
+  observeGoal(sessionId: string): Promise<Omit<GoalObservation,'items'> & {items:(GoalItem | BrowseItem)[]}>;
   applyGoal(sessionId: string, revision: string, command: GoalCommand): Promise<boolean>;
   finishGoal(sessionId: string, message: string): Promise<void>;
   stopGoal(sessionId: string): Promise<void>;
@@ -41,6 +43,8 @@ export type GoalResult = {
   steps: number;
   message: string;
   history: string[];
+  browseCheckpoint?: BrowseCheckpoint;
+  partial?: true;
 };
 export type PhoneGoalOptions = {
   goal: string;
@@ -49,6 +53,9 @@ export type PhoneGoalOptions = {
   bridge: GoalBridge;
   modelPlanner?: GoalPlanner;
   shareControls?: boolean;
+  resumeBrowse?: BrowseCheckpoint;
+  resumeVisible?: boolean;
+  onBrowseCheckpoint?: (checkpoint: BrowseCheckpoint) => void;
   signal?: AbortSignal;
   onProgress?: (message: string) => void;
 };
@@ -245,6 +252,8 @@ function viewSignature(items: GoalItem[]): string {
 export function describePhoneGoal(goal: string, appLabel: string, packageName: string):
     { mode: GoalMode; target: string; checkOnly: boolean } | { error: string } {
   if (!packageName.trim() || packageName.length > 255) return { error: '请选择手机上安装的目标应用。' };
+  const browse = parseBrowseGoal(goal,appLabel,packageName);
+  if (browse) return browse;
   const navigation = parseNavigationGoal(goal, appLabel);
   // Scope-only app phrases such as “在绘图里把线条改为蓝色” can resemble long tab names.
   // Prefer an operation only when the request explicitly describes a change/calculation rather than opening a page.
@@ -261,6 +270,31 @@ export function describePhoneGoal(goal: string, appLabel: string, packageName: s
   return { target, checkOnly, mode };
 }
 
+// Only bridge-owned status texts are eligible for a chat receipt. Window and
+// provider exception messages can contain page text or credentials.
+const nativeGoalReasons: Record<string,string> = {
+  '请先解锁手机。':'手机处于锁屏状态。解锁后可以继续。',
+  '屏幕已锁定，导航已停止。':'屏幕已锁定。解锁后可以继续。',
+  '屏幕已锁定或导航已超时。':'安卓报告锁屏或导航超时。回到目标应用后可以继续。',
+  '辅助功能服务已关闭。':'安卓无障碍服务已关闭。在设置里重新开启「Ada 应用内导航」后可以继续。',
+  '辅助功能服务已断开。':'安卓无障碍服务已断开。在设置里重新开启「Ada 应用内导航」后可以继续。',
+  '请先启用 Ada 应用内导航辅助功能。':'安卓无障碍服务尚未开启。在设置中开启「Ada 应用内导航」后可以继续。',
+  '请启用 Ada 应用内导航辅助服务。':'安卓无障碍服务尚未开启。在设置中开启「Ada 应用内导航」后可以继续。',
+  '未找到应用的可用启动入口。':'安卓没有找到这个应用的启动入口。',
+  '未能确认目标应用的前台窗口，导航已停止。':'安卓没有确认所选应用处于前台。目标应用显示后可以继续。',
+  '已离开目标应用或打开其他窗口，导航已停止。':'前台窗口已经切换。回到所选应用后可以继续。',
+  '已进入受保护的窗口，请手动操作。':'安卓将当前窗口标为受保护。回到普通应用页面后可以继续。',
+  '当前窗口需要手动操作，导航已停止。':'当前窗口限制无障碍操作。回到可以浏览的应用页面后可以继续。',
+  '当前窗口需要你手动操作，目标导航已停止。':'当前窗口限制无障碍操作。回到可以浏览的应用页面后可以继续。',
+  '当前页面无法安全识别，请手动导航。':'安卓无法识别这个页面的可操作控件。页面加载稳定后可以继续。',
+  '当前页面已不可用，目标导航已停止。':'先前的页面已不可用。显示目标应用后可以继续。',
+  '当前前台页面已变化，无法确认导航结果。':'最终核对时前台页面已经变化。回复「继续」可以重新核对。',
+  '目标导航已达到两分钟时限。':'已到安卓两分钟导航时限。回复「继续」可以重新检查。',
+  '导航已超时，请回到 Ada 重新开始。':'安卓导航已超时。回复「继续」可以重新检查。',
+  '你已停止导航。':'你已在手机上停止本次操作。',
+  '系统中断了导航。':'安卓系统中断了导航。回复「继续」可以重新检查。',
+};
+
 export async function runPhoneGoal(options: PhoneGoalOptions): Promise<GoalResult> {
   const { bridge, signal, goal, appLabel, packageName, modelPlanner, onProgress } = options;
   const history: string[] = [];
@@ -271,11 +305,25 @@ export async function runPhoneGoal(options: PhoneGoalOptions): Promise<GoalResul
   const plan = describePhoneGoal(goal, appLabel, packageName);
   if ('error' in plan) return result('unverified', plan.error);
   const { target, checkOnly, mode } = plan;
+  if (mode === 'videoSearch' || mode === 'menuCompare') return runBrowsePhoneGoal(options,{mode,target,checkOnly:false});
+  if (options.resumeVisible) return result('unverified', '此任务无法从刚才的页面继续。');
   const interactive = mode === 'interactive';
   if (interactive && !modelPlanner) return result('unverified', '这个交互任务需要模型规划。请在模型设置中连接模型，并在任务面板确认使用。');
   if (modelPlanner && options.shareControls !== true) return result('stopped', '需要先确认是否将目标和可见控件发送给当前模型。');
   const controller = new AbortController();
   let session = '';
+  let nativeReason: string | undefined;
+  let controlCount: number | undefined;
+  let phase: 'start' | 'observe' | 'plan' | 'apply' | 'finish' = 'start';
+  const app = appLabel.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff「」]/g,'').slice(0,42) || '所选应用';
+  const subject = target.length <= 60 ? target : target.slice(0,59) + '…';
+  const issue = (reason: string, status: GoalResult['status'] = 'unverified'): GoalResult => {
+    const progress = steps ? '已执行 ' + steps + ' 步。' : '尚未执行应用内步骤。';
+    const controls = controlCount === undefined ? '' : controlCount === 0 ? '上次读取的页面没有可用于此任务的控件。' :
+      '上次读取的页面有 ' + controlCount + ' 个可用于此任务的控件。';
+    return result(status,'「' + app + '」中的目标「' + subject + '」尚未核实。' + reason + progress + controls);
+  };
+  const ended = () => signal?.aborted ? stopped() : issue(nativeReason || '安卓已结束这次导航。回复「继续」可以重新核对。','stopped');
   let stopTask: Promise<void> | undefined;
   const stopNative = () => {
     controller.abort();
@@ -290,9 +338,16 @@ export async function runPhoneGoal(options: PhoneGoalOptions): Promise<GoalResul
     if (controller.signal.aborted) return Promise.resolve({ state: 'stopped', revision: '', items: [] });
     if (Date.now() - started >= maxRuntime || ++observations > 360) throw new Error('deadline');
     pendingRead = bridge.observeGoal(session).then(value => {
-      if (value.state === 'stopped' || value.state === 'waiting') return { ...value, items: [] };
+      if (value.state === 'stopped' || value.state === 'waiting') {
+        if (value.state === 'stopped' && typeof value.message === 'string' &&
+          Object.prototype.hasOwnProperty.call(nativeGoalReasons, value.message)) nativeReason = nativeGoalReasons[value.message];
+        return { ...value, items: [] };
+      }
       if (value.state !== 'ready' || !value.revision || !Array.isArray(value.items)) throw new Error('observation');
-      return { state: 'ready' as const, revision: value.revision, items: checkedItems(value.items, target, mode) };
+      const items = checkedItems(value.items.filter((row): row is GoalItem => !row?.role ||
+        ['button','tab','toggle','value','heading','item','scroll'].includes(row.role)), target, mode);
+      controlCount = items.length;
+      return { state: 'ready' as const, revision: value.revision, items };
     }).finally(() => { pendingRead = undefined; });
     return pendingRead;
   };
@@ -311,10 +366,11 @@ export async function runPhoneGoal(options: PhoneGoalOptions): Promise<GoalResul
     let firstItems: GoalItem[] | undefined;
     let previousRevision = '';
     while (!final && !controller.signal.aborted) {
+      phase = 'observe';
       const snapshot = await observe();
-      if (snapshot.state === 'stopped' || controller.signal.aborted) { final = stopped(); break; }
+      if (snapshot.state === 'stopped' || controller.signal.aborted) { final = ended(); break; }
       if (snapshot.state === 'waiting') {
-        if (++waiting >= 20) final = result('unverified', '目标应用尚未显示可核验的页面。');
+        if (++waiting >= 20) final = issue('安卓一直在等待目标应用显示稳定的前台页面。页面加载后可以继续。');
         continue;
       }
       waiting = 0;
@@ -335,14 +391,14 @@ export async function runPhoneGoal(options: PhoneGoalOptions): Promise<GoalResul
         final = result('completed', message);
         break;
       }
-      if (checkOnly && !interactive) { final = result('unverified', '当前界面缺少「' + target + '」已打开的可见证据。'); break; }
-      if (steps >= maxSteps && !interactive) { final = result('unverified', '已到八步上限，仍未确认目标页面。'); break; }
+      if (checkOnly && !interactive) { final = issue('没有读到已选中的目标标签或目标页面内容。'); break; }
+      if (steps >= maxSteps && !interactive) { final = issue('已到八步上限，仍未确认目标页面。'); break; }
       const toggle = interactive ? satisfiedToggle(target, items) : undefined;
       const view = viewSignature(items);
       // Some apps expose only the final value, e.g. calculator '='. A changed native
       // revision plus accepted-step history may be all the model can use between steps.
       if (!toggle && steps && view === previousView && (!interactive || snapshot.revision === previousRevision)) {
-        if (++unchanged >= 5) final = result('unverified', '操作后界面没有可核实的变化，已停止。');
+        if (++unchanged >= 5) final = issue('上一步操作后界面没有可核实的变化。页面加载后可以继续。');
         continue;
       }
       unchanged = 0;
@@ -351,10 +407,11 @@ export async function runPhoneGoal(options: PhoneGoalOptions): Promise<GoalResul
         // The same independent fresh-revision check below verifies this local proof.
         decision = { kind: 'done', evidenceId: toggle.id, value: toggle.checked ? 'on' : 'off' };
       } else if (modelPlanner) {
+        phase = 'plan';
         const outcome = await modelWithWatch(modelPlanner, snapshot, target, checkOnly, mode, observe, controller.signal, history);
-        if ('stopped' in outcome) { final = stopped(); break; }
+        if ('stopped' in outcome) { final = ended(); break; }
         if ('changed' in outcome) {
-          if (++stale >= 6) final = result('unverified', '页面持续变化，未能确定下一步。');
+          if (++stale >= 6) final = issue('规划下一步时页面持续变化。页面稳定后可以继续。');
           continue;
         }
         decision = outcome.decision;
@@ -364,51 +421,56 @@ export async function runPhoneGoal(options: PhoneGoalOptions): Promise<GoalResul
         decision = localGoalDecision(target, checkOnly, items);
       }
       if (controller.signal.aborted) { final = stopped(); break; }
+      phase = 'observe';
       if (interactive && (decision.kind === 'done' || decision.kind === 'observed') && 'value' in decision) {
         const proof = { id: decision.evidenceId, value: decision.value };
         const verify = decision.kind === 'done' ? verifyInteractiveEvidence : verifyObservedEvidence;
         const valid = verify(target, items, proof, firstItems, steps);
-        if (!valid) { final = result('unverified', '当前控件没有显示可以核实的任务结果。'); break; }
+        if (!valid) { final = issue('模型提出的结果与可核对的控件状态不一致。'); break; }
         const confirmation = await observe();
-        if (controller.signal.aborted || confirmation.state === 'stopped') { final = stopped(); break; }
+        if (controller.signal.aborted || confirmation.state === 'stopped') { final = ended(); break; }
         if (confirmation.state !== 'ready' || confirmation.revision !== snapshot.revision ||
             !verify(target, confirmation.items, proof, firstItems, steps)) {
-          if (++stale >= 6) final = result('unverified', '核验时界面持续变化，无法确认结果。');
+          if (++stale >= 6) final = issue('两次读取的页面状态持续变化，无法确认结果。');
           continue;
         }
         const observed = valid.role === 'toggle' ? valid.label + (valid.checked ? '（已开启）' : '（已关闭）') : valid.label;
         history.push('界面核验：' + observed);
         if (decision.kind === 'observed') {
-          final = result('observed', '当前界面显示「' + observed + '」。任务是否达成仍需你核对。');
+          final = {...result('observed', '当前界面显示「' + observed + '」。任务是否达成仍需你核对。'), partial:true};
         } else {
           final = result('completed', '已从当前界面核实「' + observed + '」。');
         }
         break;
       }
       if (decision.kind !== 'act' || !validCommand(decision.command)) {
-        final = result('unverified', decision.kind === 'done' ? '当前界面没有足够证据确认完成。' : stopReason);
+        const reason = decision.kind === 'done' ? '页面没有显示与完成条件相符的状态。' :
+          !items.length ? '页面加载后，回复「继续」可以重新读取。' :
+          modelPlanner ? '模型没有找到能用当前控件完成目标的步骤。' : '当前控件中没有找到目标页的入口或可以继续浏览的列表。';
+        final = issue(reason);
         break;
       }
-      if (checkOnly) { final = result('unverified', '此任务仅核对现状，未执行更改。'); break; }
-      if (steps >= maxSteps) { final = result('unverified', '已到八步上限，当前结果仍未核实。'); break; }
+      if (checkOnly) { final = issue('只读检查缺少结果证据，建议的下一步会改变界面。'); break; }
+      if (steps >= maxSteps) { final = issue('已到八步上限，当前结果仍未核实。'); break; }
       const command = decision.command;
       if ((command.op === 'back' && steps === 0) || !mayApply(target, items, command, mode)) {
-        final = result('unverified', '建议的步骤与当前导航目标不匹配，已停止。');
+        final = issue('建议的步骤与当前目标或可操作控件不匹配。');
         break;
       }
       const label = command.op === 'back' ? '' : items.find(item => item.id === command.id)?.label ?? '';
       const key = JSON.stringify([view, command.op, label, command.op === 'scroll' ? command.direction : '']);
-      if (tried.has(key)) { final = result('unverified', '已回到先前观察到的页面，停止重复操作。'); break; }
+      if (tried.has(key)) { final = issue('回到了先前的页面，再执行同一步会重复操作。'); break; }
       // Model latency can outlive the observed screen. Re-read its revision before every instruction.
       const fresh = await observe();
-      if (controller.signal.aborted || fresh.state === 'stopped') { final = stopped(); break; }
+      if (controller.signal.aborted || fresh.state === 'stopped') { final = ended(); break; }
       if (fresh.state !== 'ready' || fresh.revision !== snapshot.revision || viewSignature(fresh.items) !== view ||
           !mayApply(target, fresh.items, command, mode)) {
-        if (++stale >= 6) final = result('unverified', '页面持续变化，未能确定下一步。');
+        if (++stale >= 6) final = issue('执行前重新读取时，目标控件所在页面持续变化。');
         continue;
       }
+      phase = 'apply';
       if (!await bridge.applyGoal(session, fresh.revision, command)) {
-        if (++stale >= 6) final = result('unverified', '当前页面未接受导航步骤，已停止。');
+        if (++stale >= 6) final = issue('多次核对后，安卓仍未接受这一步界面操作。');
         continue;
       }
       steps++;
@@ -421,10 +483,19 @@ export async function runPhoneGoal(options: PhoneGoalOptions): Promise<GoalResul
       onProgress?.(entry + '，正在核对页面');
     }
     final ??= stopped();
-    if (final.status === 'stopped' || controller.signal.aborted) stopNative();
-    else await bridge.finishGoal(session, final.message);
-  } catch {
-    final = controller.signal.aborted ? stopped() : result('unverified', '任务未能继续，未确认到达目标页面。');
+    if (final.status === 'stopped' || final.status === 'unverified' || controller.signal.aborted) stopNative();
+    else {
+      phase = 'finish';
+      await bridge.finishGoal(session, final.message);
+    }
+  } catch (error) {
+    const text = error instanceof Error ? error.message : '';
+    const nativeKey = phase !== 'plan' && Object.keys(nativeGoalReasons).find(key=>text === key || text.endsWith(': ' + key));
+    const failure = {start:'安卓没有建立目标应用的导航会话。',observe:'安卓未能读取目标应用的页面状态。',
+      plan:'等待模型规划下一步时发生错误。可以在模型连接恢复后继续。',
+      apply:'安卓在执行当前界面操作时返回错误。',finish:'最终核对时未能再次确认页面状态。'};
+    const reason = nativeKey ? nativeGoalReasons[nativeKey] : text === 'deadline' ? '已到本次执行时限。回复「继续」可以重新检查。' : failure[phase];
+    final = controller.signal.aborted ? stopped() : issue(reason);
     stopNative();
   } finally {
     signal?.removeEventListener('abort', stopNative);

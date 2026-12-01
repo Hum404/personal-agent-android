@@ -1,9 +1,10 @@
 import { prepareChatPhone, runApprovedChatPhone, type ChatPhoneDevice, type ChatPhonePreparation } from './chatPhone.ts';
+import { parseBrowseGoal, type BrowseCheckpoint } from './browsePhoneGoal.ts';
 import type { GoalPlanner, GoalResult } from './phoneGoal.ts';
 import type { DeviceApp } from './deviceControl';
 
 export type PendingPhoneTurn = Exclude<ChatPhonePreparation, { kind: 'blocked' }>;
-export type PhoneDecision = { kind: 'approve' | 'refresh' | 'decline' } | { kind: 'choose'; app: string };
+export type PhoneDecision = { kind: 'approve' | 'approveVisible' | 'refresh' | 'decline' } | { kind: 'choose'; app: string };
 type Input = {
   goal: string;
   app?: string;
@@ -16,6 +17,10 @@ type Input = {
   onStart: (scope: DeviceApp) => Promise<void>;
   onProgress: (message: string) => void;
   restoredApproval?: PendingPhoneTurn;
+  restoredVisible?: boolean;
+  previousAttemptApp?: DeviceApp;
+  resumeBrowse?: BrowseCheckpoint;
+  onBrowseCheckpoint?: (checkpoint: BrowseCheckpoint) => void;
 };
 
 // Await chat input without holding an Android session, and recheck the device
@@ -26,22 +31,30 @@ export async function phoneTurn(input: Input): Promise<GoalResult> {
   const end = (message: string, status: GoalResult['status'] = 'unverified'): GoalResult =>
     ({ status, steps: 0, message, history: [] });
   while (!input.signal.aborted) {
-    const ready = await prepareChatPhone({ goal: input.goal, app, previousApp: input.previousApp,
+    const current = await prepareChatPhone({ goal: input.goal, app, previousApp: input.previousApp,
       device: input.device, modelName: input.modelName, signal: input.signal });
     if (input.signal.aborted) break;
-    if (ready.kind === 'blocked') return end(ready.message);
+    if (current.kind === 'blocked') return end(current.message);
+    const offerResumeVisible = current.kind === 'approval' && input.device?.resumeVisibleGoalTask &&
+      current.app.packageName === input.previousAttemptApp?.packageName &&
+      !!parseBrowseGoal(current.goal,current.app.label,current.app.packageName);
+    const ready = offerResumeVisible ? {...current,offerResumeVisible:true as const} : current;
     const sameApproval = restored?.kind === 'approval' && ready.kind === 'approval' &&
       restored.goal === ready.goal && restored.app.packageName === ready.app.packageName &&
-      restored.modelName === ready.modelName && restored.message === ready.message;
+      restored.modelName === ready.modelName && restored.message === ready.message &&
+      (!input.restoredVisible || (offerResumeVisible && restored.offerResumeVisible));
     restored = undefined;
-    const decision = sameApproval ? {kind:'approve' as const} : await input.ask(ready);
+    const decision: PhoneDecision = sameApproval
+      ? {kind:input.restoredVisible ? 'approveVisible' : 'approve'} : await input.ask(ready);
     if (input.signal.aborted || decision.kind === 'decline') break;
     if (decision.kind === 'choose') { app = decision.app; continue; }
-    if (decision.kind !== 'approve' || ready.kind !== 'approval') continue;
+    const visible = decision.kind === 'approveVisible';
+    if (ready.kind !== 'approval' || (visible ? !offerResumeVisible : decision.kind !== 'approve')) continue;
     await input.onStart(ready.app);
     if (input.signal.aborted) break;
     return runApprovedChatPhone({ approval: ready, device: input.device, modelPlanner: input.modelPlanner,
-      modelName: input.modelName, signal: input.signal, onProgress: input.onProgress });
+      modelName: input.modelName, resumeBrowse: input.resumeBrowse, signal: input.signal, onProgress: input.onProgress,
+      onBrowseCheckpoint: input.onBrowseCheckpoint, resumeVisible: visible });
   }
   return end('本次手机操作已停止。', 'stopped');
 }

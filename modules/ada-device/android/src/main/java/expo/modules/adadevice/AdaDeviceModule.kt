@@ -84,20 +84,12 @@ class AdaDeviceModule : Module() {
     }
 
     AsyncFunction("startGoalTask") Coroutine { packageName: String, mode: String, target: String ->
-      val app = selectedApp(packageName)
-      withContext(Dispatchers.Main.immediate) {
-        val activity = foregroundActivity()
-        val session = AdaDeviceService.startGoal(app.component.packageName, app.label, mode, target)
-        ownedGoal = session
-        try {
-          launch(activity, app)
-          session
-        } catch (failure: RuntimeException) {
-          AdaDeviceService.stopGoal(session)
-          ownedGoal = null
-          throw failure
-        }
-      }
+      startGoalTask(packageName, mode, target, resumeVisible = false)
+    }
+
+    AsyncFunction("resumeVisibleGoalTask") Coroutine { packageName: String, mode: String, target: String ->
+      require(PhoneBrowsePolicy.isBrowse(mode)) { "只有已确认的公开浏览任务可以接续当前页面。" }
+      startGoalTask(packageName, mode, target, resumeVisible = true)
     }
 
     AsyncFunction("observeGoal") Coroutine { sessionId: String ->
@@ -105,7 +97,7 @@ class AdaDeviceModule : Module() {
       delay(350)
       withContext(Dispatchers.Main.immediate) {
         if (destroyed || ownedGoal != sessionId) {
-          mapOf<String, Any?>("state" to "stopped", "revision" to "", "items" to emptyList<Any>(), "message" to "导航会话已结束。")
+          AdaDeviceService.endedObservation(sessionId)
         } else {
           val result = AdaDeviceService.observeGoal(sessionId)
           if (result["state"] == "stopped") ownedGoal = null
@@ -152,6 +144,28 @@ class AdaDeviceModule : Module() {
 
     AsyncFunction("stopTask") Coroutine { ->
       withContext(Dispatchers.Main.immediate) { AdaDeviceService.stop() }
+    }
+  }
+
+  private suspend fun startGoalTask(packageName: String, mode: String, target: String, resumeVisible: Boolean): String {
+    val app = selectedApp(packageName)
+    return withContext(Dispatchers.Main.immediate) {
+      val activity = foregroundActivity()
+      val session = AdaDeviceService.startGoal(app.component.packageName, app.label, mode, target, resumeVisible)
+      ownedGoal = session
+      try {
+        if (resumeVisible) {
+          // Restore the task underneath Ada without launching the target's entry activity again.
+          check(activity.moveTaskToBack(true)) {
+            "系统没有将 Ada 移到后台，任务已停止。请通过最近任务打开「${app.label}」，再回到 Ada 继续。"
+          }
+        } else launch(activity, app)
+        session
+      } catch (failure: RuntimeException) {
+        AdaDeviceService.stopGoal(session)
+        ownedGoal = null
+        throw failure
+      }
     }
   }
 

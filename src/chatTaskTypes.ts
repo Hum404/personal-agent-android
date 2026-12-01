@@ -1,5 +1,6 @@
 import { isAgentAction, type AgentAction } from './engine.ts';
 import type { AgentId } from './agentSkills.ts';
+import { restoreBrowseCheckpoint, type BrowseCheckpoint } from './browsePhoneGoal.ts';
 import type { ChatPhonePreparation } from './chatPhone.ts';
 
 export type ChatAppRef = { label: string; packageName: string };
@@ -16,7 +17,17 @@ export type ChatTaskStep = {
   summary: string;
   status: 'running' | 'completed' | 'failed' | 'interrupted';
 };
+export type ChatPhoneAttempt = {
+  goal: string;
+  appHint?: string;
+  app?: ChatAppRef;
+  progress?: string;
+  reason?: string;
+  outcome?: 'verified' | 'observed' | 'partial' | 'failed' | 'stopped';
+  checkpoint?: BrowseCheckpoint;
+};
 export type ChatTask = {
+  phone?: ChatPhoneAttempt;
   prompt: string;
   status: 'running' | 'awaiting' | 'completed' | 'stopped' | 'failed' | 'interrupted';
   steps: ChatTaskStep[];
@@ -104,7 +115,8 @@ function restorePending(value: unknown): ChatTask['pending'] {
   if (kind !== 'approval' && kind !== 'permission') return;
   const app = restoreAppRef(value.app);
   if (!app || !(value.modelName === null || shortText(value.modelName, 512))) return;
-  return { kind, goal, message, app, modelName: value.modelName };
+  return { kind, goal, message, app, modelName:value.modelName,
+    ...(kind === 'approval' && value.offerResumeVisible === true ? {offerResumeVisible:true} : {}) };
 }
 
 function restoreStep(value: unknown): ChatTaskStep | undefined {
@@ -113,6 +125,23 @@ function restoreStep(value: unknown): ChatTaskStep | undefined {
   const status = value.status === 'running' ? 'interrupted' : value.status;
   if (status !== 'completed' && status !== 'failed' && status !== 'interrupted') return;
   return { id: value.id, name: value.name, summary: value.summary, status };
+}
+
+// A checkpoint identifies evidence to verify again in the current foreground
+// app. It contains no node IDs, previous consent or executable command.
+function restorePhoneAttempt(value: unknown): ChatPhoneAttempt | undefined {
+  if (!isRecord(value) || !shortText(value.goal, 180)) return;
+  const attempt: ChatPhoneAttempt = {goal:value.goal};
+  const app = restoreAppRef(value.app);
+  if (app) attempt.app = app;
+  if (shortText(value.appHint,255)) attempt.appHint = value.appHint;
+  if (shortText(value.progress,1200)) attempt.progress = value.progress;
+  if (shortText(value.reason,4000)) attempt.reason = value.reason;
+  const outcome = value.outcome;
+  if (outcome === 'verified' || outcome === 'observed' || outcome === 'partial' || outcome === 'failed' || outcome === 'stopped') attempt.outcome = outcome;
+  const checkpoint = app && restoreBrowseCheckpoint(value.checkpoint, app.packageName);
+  if (checkpoint) attempt.checkpoint = checkpoint;
+  return attempt;
 }
 
 // Only called on cold load. A saved running task has no live execution or approval token.
@@ -130,6 +159,8 @@ function restoreChatTask(value: unknown): ChatTask | undefined {
     ids.add(step.id);
   }
   const task: ChatTask = { prompt: value.prompt, status: status === 'running' ? 'interrupted' : status, steps };
+  const phone = restorePhoneAttempt(value.phone);
+  if (phone) task.phone = phone;
   if (status === 'awaiting' && value.pending !== undefined) {
     const pending = restorePending(value.pending);
     if (pending) task.pending = pending;

@@ -1,6 +1,7 @@
 package expo.modules.adadevice
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.KeyguardManager
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -38,13 +39,20 @@ class AdaDeviceService : AccessibilityService() {
   )
 
   // Window lists briefly lose a usable root while Android replaces one Activity with another.
-  private class LeftTarget : Exception()
+  private class LeftTarget(val reason: String = "已离开目标应用或打开其他窗口，导航已停止。") : Exception()
 
   private var task: Task? = null
   private val main = Handler(Looper.getMainLooper())
-  private var lastGoal: String? = null
   private val absoluteExpiry = Runnable { finish("stopped", "目标导航已达到两分钟时限。") }
-  private val expiry = Runnable { finish("stopped", "导航已超时，请回到 Ada 重新开始。") }
+  private val expiry = Runnable {
+    val current = task
+    val message = if (current?.entered == false && current.goal?.resumeVisible == true)
+      "等候期间未看到「${current.label}」的原页面。请从最近任务打开该应用，再回到 Ada 继续。"
+    else if (current?.entered == false && current.goal?.mode?.let(PhoneBrowsePolicy::isBrowse) == true)
+      "应用启动后仍未提供可读取的前台窗口。请在应用内查看加载状态，然后回到 Ada 说「继续」。"
+      else "导航已超时，请回到 Ada 重新开始。"
+    finish("stopped", message)
+  }
   private var recheckPending = false
   private val earlyRecheck = Runnable { updateForeground(settled = false) }
   private val recheck = Runnable {
@@ -70,6 +78,11 @@ class AdaDeviceService : AccessibilityService() {
 
   private fun watchWindows(enabled: Boolean) {
     val info = serviceInfo ?: return
+    // Android normally flattens layout-only card containers, detaching item names from their prices.
+    // Preserve that visible parent/child structure only for the duration of a browse session.
+    val structural = AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS
+    info.flags = if (enabled && task?.goal?.mode?.let(PhoneBrowsePolicy::isBrowse) == true)
+      info.flags or structural else info.flags and structural.inv()
     info.eventTypes = if (enabled) AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or AccessibilityEvent.TYPE_WINDOWS_CHANGED else 0
     serviceInfo = info
   }
@@ -97,7 +110,7 @@ class AdaDeviceService : AccessibilityService() {
       top = false
       record("waiting", current, "等待目标应用打开。")
       watchWindows(true)
-      main.postDelayed(expiry, 20_000)
+      main.postDelayed(expiry, goal?.startupTimeout() ?: 20_000L)
       if (goal != null) main.postDelayed(absoluteExpiry, 120_000)
     } catch (e: RuntimeException) {
       finish("stopped", "导航未能启动。")
@@ -111,7 +124,16 @@ class AdaDeviceService : AccessibilityService() {
     if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && event.packageName?.toString() == current.pkg) {
       val name = event.className?.toString().orEmpty()
       if (DeviceNavigationPolicy.protectedWindow(name)) {
-        finish("stopped", "已进入受保护的窗口，请手动操作。")
+        val browse = current.goal?.mode?.let(PhoneBrowsePolicy::isBrowse) == true
+        val reason = if (browse && (name.contains("dialog", true) || name.contains("popup", true))) {
+          val root = rootInActiveWindow
+          try {
+            if (root?.packageName == current.pkg && root.windowId == event.windowId)
+              browseDialogMessage(root, current.pkg) else null
+          } finally { root?.recycle() }
+        } else null
+        finish("stopped", reason ?: if (browse) "应用打开了需要你处理的弹窗或受保护页面。请在应用中查看，回到 Ada 说「继续」。"
+          else "已进入受保护的窗口，请手动操作。")
         return
       }
       if (name.isNotBlank()) {
@@ -141,7 +163,7 @@ class AdaDeviceService : AccessibilityService() {
             // These two one-shot checks are used only during an unresolved transition.
             // The panel stays hidden; a fresh event can re-establish the target immediately.
             main.postDelayed(earlyRecheck, 350)
-            main.postDelayed(recheck, 5_000)
+            main.postDelayed(recheck, current.goal?.transitionTimeout(SystemClock.elapsedRealtime()) ?: 5_000L)
           }
         }
         return
@@ -156,13 +178,32 @@ class AdaDeviceService : AccessibilityService() {
         record("active", current, if (current.goal == null) "请在目标应用内逐步确认。" else "正在核对目标应用的导航控件。")
       }
       showPanel(current)
-    } catch (_: LeftTarget) {
-      finish("stopped", "已离开目标应用或打开其他窗口，导航已停止。")
-    } catch (_: DeviceSemanticNavigation.ProtectedScreen) {
-      finish("stopped", "当前窗口需要手动操作，导航已停止。")
+    } catch (left: LeftTarget) {
+      finish("stopped", left.reason)
+    } catch (blocked: DeviceSemanticNavigation.ProtectedScreen) {
+      finish("stopped", blocked.message ?: "当前窗口需要手动操作，导航已停止。")
     } catch (_: RuntimeException) {
       finish("stopped", "当前页面无法用于导航，任务已停止。")
     }
+  }
+
+  /** Read only fixed blocker signals from a visible dialog owned by the target. This path cannot act. */
+  private fun browseDialogMessage(root: AccessibilityNodeInfo, pkg: String): String? {
+    val signals = PhoneBrowsePolicy.BlockerSignals()
+    var budget = 150
+    fun visit(node: AccessibilityNodeInfo, depth: Int) {
+      if (--budget < 0 || depth > 20 || !node.isVisibleToUser || node.packageName?.toString() != pkg ||
+        node.isEditable || node.isPassword || Build.VERSION.SDK_INT >= 34 && node.isAccessibilityDataSensitive) return
+      signals.see(node.text)
+      signals.see(node.contentDescription)
+      for (i in 0 until node.childCount) {
+        if (budget <= 0) break
+        val child = node.getChild(i) ?: continue
+        try { visit(child, depth + 1) } finally { child.recycle() }
+      }
+    }
+    visit(root, 0)
+    return signals.message()
   }
 
   private fun unlocked(): Boolean = !getSystemService(KeyguardManager::class.java).isKeyguardLocked &&
@@ -172,31 +213,50 @@ class AdaDeviceService : AccessibilityService() {
   private fun focusedTarget(current: Task): AccessibilityNodeInfo? {
     val all = windows
     try {
-      if (current.entered && all.any { it.type == AccessibilityWindowInfo.TYPE_SYSTEM && it.isFocused }) throw LeftTarget()
+      if (current.entered && all.any { it.type == AccessibilityWindowInfo.TYPE_SYSTEM && it.isFocused })
+        throw LeftTarget("系统界面正在前台，请处理当前提示并返回目标应用后继续。")
       val focused = all.singleOrNull { it.isFocused && it.type == AccessibilityWindowInfo.TYPE_APPLICATION } ?: return null
       val root = focused.root ?: return null
       val owner = root.packageName?.toString()
       if (owner != current.pkg) {
         root.recycle()
+        if (owner?.endsWith(".permissioncontroller") == true && current.goal?.mode?.let(PhoneBrowsePolicy::isBrowse) == true)
+          throw LeftTarget("系统正在显示权限请求。请在手机上自行选择，然后回到 Ada 说「继续」。")
         if (current.entered && !owner.isNullOrBlank()) throw LeftTarget()
         return null
       }
       val parent = focused.parent
       val hasParent = parent != null
       parent?.recycle()
+      if (hasParent && current.goal?.mode?.let(PhoneBrowsePolicy::isBrowse) == true) {
+        val reason = try { browseDialogMessage(root, current.pkg) } finally { root.recycle() }
+        throw DeviceSemanticNavigation.ProtectedScreen(reason ?: "应用打开了需要你处理的子窗口，请在应用中查看后继续。")
+      }
       if (hasParent || (Build.VERSION.SDK_INT >= 26 && focused.isInPictureInPictureMode) ||
         all.any { window ->
           window.id != focused.id &&
             (window.type == AccessibilityWindowInfo.TYPE_APPLICATION && window.layer > focused.layer ||
               window.type == AccessibilityWindowInfo.TYPE_SYSTEM && (window.isActive || window.isFocused))
         }) {
-        root.recycle()
+        val reason = try {
+          if (current.goal?.mode?.let(PhoneBrowsePolicy::isBrowse) == true && all.none {
+              it.type == AccessibilityWindowInfo.TYPE_SYSTEM && (it.isActive || it.isFocused)
+            }) {
+            val top = all.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }.maxByOrNull { it.layer }
+            val visible = top?.takeIf { it.id != focused.id && it.isActive }?.root
+            try { if (visible?.packageName?.toString() == current.pkg) browseDialogMessage(visible, current.pkg) else null }
+            finally { visible?.recycle() }
+          } else null
+        } finally { root.recycle() }
+        if (reason != null) throw DeviceSemanticNavigation.ProtectedScreen(reason)
         return null
       }
       if (DeviceNavigationPolicy.protectedWindow(focused.title) ||
         (current.lastWindow == focused.id && DeviceNavigationPolicy.protectedWindow(current.windowClass))) {
-        root.recycle()
-        throw DeviceSemanticNavigation.ProtectedScreen()
+        val reason = try {
+          if (current.goal?.mode?.let(PhoneBrowsePolicy::isBrowse) == true) browseDialogMessage(root, current.pkg) else null
+        } finally { root.recycle() }
+        throw DeviceSemanticNavigation.ProtectedScreen(reason)
       }
       return root
     } finally {
@@ -220,7 +280,12 @@ class AdaDeviceService : AccessibilityService() {
       finish("stopped", "屏幕已锁定或导航已超时。")
       return null
     }
-    if (!current.entered || goal.settling(now)) return null
+    // A cold launch or nested dialog can expose its first readable root without a new window event.
+    if (!current.entered) {
+      updateForeground(settled = false)
+      if (task !== current || !current.entered) return null
+    }
+    if (goal.settling(now)) return null
     try {
       val root = focusedTarget(current)
       if (root == null || panel?.isShown != true) {
@@ -231,8 +296,15 @@ class AdaDeviceService : AccessibilityService() {
       }
       val window = root.windowId
       return DeviceSemanticNavigation(root, current.pkg) { sameWindow(current, window) }.use { screen ->
-        screen.inspect()
-        val page = if (goal.mode == "interactive")
+        try { screen.inspect() } catch (blocked: DeviceSemanticNavigation.ProtectedScreen) {
+          if (PhoneBrowsePolicy.isBrowse(goal.mode)) {
+            browseDialogMessage(root, current.pkg)?.let { throw DeviceSemanticNavigation.ProtectedScreen(it) }
+          }
+          throw blocked
+        }
+        val page = if (PhoneBrowsePolicy.isBrowse(goal.mode))
+          screen.browsePage(current.windowClass, goal)
+        else if (goal.mode == "interactive")
           screen.interactivePage(current.windowClass, goal.target, checkNotNull(current.interactiveResources), current.calculator)
         else screen.goalPage(current.windowClass, goal.mode, goal.target)
         if (!sameWindow(current, window) || panel?.isShown != true) {
@@ -241,10 +313,10 @@ class AdaDeviceService : AccessibilityService() {
         }
         body(current, goal, screen, page, SystemClock.elapsedRealtime())
       }
-    } catch (_: LeftTarget) {
-      finish("stopped", "已离开目标应用或打开其他窗口，导航已停止。")
-    } catch (_: DeviceSemanticNavigation.ProtectedScreen) {
-      finish("stopped", "当前窗口需要你手动操作，目标导航已停止。")
+    } catch (left: LeftTarget) {
+      finish("stopped", left.reason)
+    } catch (blocked: DeviceSemanticNavigation.ProtectedScreen) {
+      finish("stopped", blocked.message ?: "当前窗口包含受保护的表单或确认操作，请在应用中查看后继续。")
     } catch (_: DeviceSemanticNavigation.ManualStep) {
       finish("stopped", "当前页面无法安全识别，请手动导航。")
     } catch (_: RuntimeException) {
@@ -272,8 +344,8 @@ class AdaDeviceService : AccessibilityService() {
         }
       } finally { screen.close() }
       if (done) advance(current) else offerManual(current, "该应用未接受此步操作。")
-    } catch (_: LeftTarget) {
-      finish("stopped", "已离开目标应用或打开其他窗口，导航已停止。")
+    } catch (left: LeftTarget) {
+      finish("stopped", left.reason)
     } catch (_: DeviceSemanticNavigation.ProtectedScreen) {
       finish("stopped", "当前窗口或控件需要手动操作，导航已停止。")
     } catch (e: DeviceSemanticNavigation.ManualStep) {
@@ -311,8 +383,10 @@ class AdaDeviceService : AccessibilityService() {
   private fun finish(state: String, message: String) {
     val current = task ?: return
     task = null
-    lastGoal = current.goal?.id
-    current.goal?.invalidate()
+    current.goal?.let { goal ->
+      lastGoalReceipt = goal.id to message
+      goal.invalidate()
+    }
     record(state, current, message)
     main.removeCallbacks(absoluteExpiry)
     main.removeCallbacks(expiry)
@@ -414,12 +488,17 @@ class AdaDeviceService : AccessibilityService() {
 
   companion object {
     @Volatile private var singleton: AdaDeviceService? = null
+    @Volatile private var lastGoalReceipt: Pair<String, String>? = null
     @Volatile private var snapshot: Map<String, Any?> = mapOf(
       "state" to "idle", "packageName" to null, "appName" to null, "stepIndex" to 0, "stepCount" to 0, "message" to ""
     )
     private fun observation(state: String, message: String) = mapOf<String, Any?>(
       "state" to state, "revision" to "", "items" to emptyList<Any>(), "message" to message
     )
+    fun endedObservation(sessionId: String): Map<String, Any?> {
+      val reason = lastGoalReceipt?.takeIf { it.first == sessionId }?.second ?: "导航会话已结束。"
+      return observation("stopped", reason)
+    }
     fun connected() = singleton != null
     fun status(): Map<String, Any?> = snapshot
     fun start(targetPackage: String, targetLabel: String, steps: List<Map<String, String>>) {
@@ -427,11 +506,14 @@ class AdaDeviceService : AccessibilityService() {
       val service = checkNotNull(singleton) { "请先启用 Ada 应用内导航辅助功能。" }
       service.arm(targetPackage, targetLabel, DeviceNavigationPolicy.parse(steps))
     }
-    fun startGoal(targetPackage: String, targetLabel: String, mode: String, target: String): String {
+    fun startGoal(targetPackage: String, targetLabel: String, mode: String, target: String, resumeVisible: Boolean = false): String {
       check(Looper.myLooper() == Looper.getMainLooper())
       val service = checkNotNull(singleton) { "请启用 Ada 应用内导航辅助服务。" }
-      require(mode in setOf("navigate", "startStopwatch", "pauseStopwatch", "interactive")) { "不支持此目标操作。" }
-      if (mode == "interactive") {
+      require(PhoneBrowsePolicy.isBrowse(mode) || mode in setOf("navigate", "startStopwatch", "pauseStopwatch", "interactive")) { "不支持此目标操作。" }
+      if (PhoneBrowsePolicy.isBrowse(mode)) {
+        require(targetPackage != DeviceNavigationPolicy.SETTINGS && !InteractiveGoalPolicy.protectedApp(targetPackage) &&
+          PhoneBrowsePolicy.validTarget(mode, target)) { "无法在该应用中执行这项公开浏览任务。" }
+      } else if (mode == "interactive") {
         require(targetPackage != DeviceNavigationPolicy.SETTINGS && !InteractiveGoalPolicy.protectedApp(targetPackage) &&
           InteractiveGoalPolicy.allowedGoal(target)) { "这个应用或目标需要你亲自操作。" }
       } else if (mode != "navigate") {
@@ -439,8 +521,8 @@ class AdaDeviceService : AccessibilityService() {
         val flags = service.packageManager.getApplicationInfo(targetPackage, 0).flags
         require(flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0) { "请选择预装的系统时钟。" }
       }
-      require(mode == "interactive" || GoalNavigationPolicy.publicLabel(target, false) != null || GoalNavigationPolicy.userPage(target)) { "请输入简短、可公开的页面名称。" }
-      val goal = GoalNavigationSession(SystemClock.elapsedRealtime(), mode, target)
+      require(PhoneBrowsePolicy.isBrowse(mode) || mode == "interactive" || GoalNavigationPolicy.publicLabel(target, false) != null || GoalNavigationPolicy.userPage(target)) { "请输入简短、可公开的页面名称。" }
+      val goal = GoalNavigationSession(SystemClock.elapsedRealtime(), mode, target, resumeVisible)
       service.arm(targetPackage, targetLabel, emptyList(), goal)
       return goal.id
     }
@@ -449,7 +531,7 @@ class AdaDeviceService : AccessibilityService() {
       service?.withGoalScreen(sessionId) { _, goal, _, page, now -> goal.observe(page, now) }?.let { return it }
       val current = service?.task?.goal
       return if (current?.id == sessionId) observation("waiting", "正在等待目标应用页面稳定。")
-      else observation("stopped", if (service?.lastGoal == sessionId) snapshot["message"].toString() else "导航会话已结束。")
+      else endedObservation(sessionId)
     }
     fun applyGoal(sessionId: String, revision: String, decision: Map<String, String>): Boolean {
       val service = singleton ?: return false
@@ -457,6 +539,8 @@ class AdaDeviceService : AccessibilityService() {
         val operation = goal.accept(page, revision, decision, now) ?: return@withGoalScreen false
         val acted = if (operation.op == "back") {
           service.sameWindow(current, page.window) && service.performGlobalAction(GLOBAL_ACTION_BACK)
+        } else if (PhoneBrowsePolicy.isBrowse(goal.mode)) {
+          screen.applyBrowse(operation, current.windowClass, goal)
         } else if (goal.mode == "interactive") {
           screen.applyInteractive(operation, goal.target, checkNotNull(current.interactiveResources), current.calculator)
         } else screen.applyGoal(operation, goal.mode, goal.target)

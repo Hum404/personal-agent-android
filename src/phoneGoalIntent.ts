@@ -1,14 +1,40 @@
 import type { DeviceApp } from './deviceControl';
+import { parseBrowseGoal } from './browsePhoneGoal.ts';
+
+const politePrefix = /^(?:(?:请你?|帮我|替我|给我|我想(?:让你)?|麻烦你?)\s*)+/;
+
+export function rulesOutPhoneExecution(input: string): boolean {
+  const request = input.trim().replace(politePrefix, '');
+  return /^(?:不要|别|不用|无需|取消|解释|如何|为什么|怎么|怎样|教我|告诉我(?:如何|怎么)|(?:do not|don't|explain|how do|how can)\b)/i.test(request);
+}
+
+// Only extract the launcher name here. The device-side goal parser decides
+// whether the *whole* requested action can run as a public browsing task.
+export function browsePhoneRequest(input: string): { goal: string; app: string } | null {
+  const goal = input.trim();
+  if (!goal || goal.length > 180 || rulesOutPhoneExecution(goal)) return null;
+  const request = goal.replace(politePrefix, '');
+  const command = request.replace(/^(?:打开|启动|进入|使用|前往|看看|查看|在|用|去)\s*[,，、:：；;]?\s*/, '');
+  const delimited = command.match(/^([^，,。；;！？?：:、]{1,38}?)(?:\s*(?:这个)?(?:应用|软件|App))?(?:里(?:面)?|中|内|上)?\s*[,，、：:；;]/i);
+  const implicit = command.match(/^([^，,。；;！？?：:、]{1,38}?)(?:\s*(?:这个)?(?:应用|软件|App))?(?:里(?:面)?|中|内|上)?\s*(?=[，,、：:；;]|(?:的)?菜单|搜|查|找|对比|比较|比一比|看|列出|选出|哪个|哪款|最便宜)/i);
+  for (const capture of [delimited,implicit]) {
+    const app = capture?.[1].trim();
+    if (app && parseBrowseGoal(goal, app)) return {goal, app};
+  }
+  return null;
+}
 
 // Opening the goal editor has no device effect. Launch requires the user's choice
 // of an installed app and an explicit start in that editor.
 export function phoneGoalRequest(input: string): { goal: string; app?: string } | null {
   const goal = input.trim();
-  if (!goal || goal.length > 360) return null;
-  const command = goal.replace(/^(?:(?:请你?|帮我|替我|给我|我想(?:让你)?|麻烦你?)\s*)+/, '')
+  if (!goal || goal.length > 360 || rulesOutPhoneExecution(goal)) return null;
+  const command = goal.replace(politePrefix, '')
     .replace(/[。！!？?]+$/, '');
   const explicit = command.match(/^(?:手机\s*Agent|(?:直接)?(?:操控|操作)手机|在(?:我的)?手机上)[，,:：\s]*(.*)$/i);
   const text = explicit?.[1] || command;
+  const browse = browsePhoneRequest(explicit?.[1] || goal);
+  if (browse) return browse;
   // Keep explicit manual steps and the dedicated in-chat location/search flows.
   if (!explicit && /[，,、；;]\s*(?:再|然后)?\s*(?:点击|点按|向下滚动|向上滚动|返回上一页|在搜索框)/.test(text)) return null;
   if (!explicit && /^(?:在地图(?:里|上|中)?|在浏览器(?:里|上|中)?|地图(?:查|搜))/.test(text)) return null;
@@ -38,15 +64,22 @@ export function phoneGoalRequest(input: string): { goal: string; app?: string } 
   return explicit ? { goal: explicit[1]?.trim() || '' } : null;
 }
 
-// An installed app name also establishes scope for verbs we have never seen.
+// A launcher name establishes the scope independently of the verb that follows.
+// Ambiguous or unknown labels are left to the chat/selection flow.
+export function explicitLauncherName(input: string): string | undefined {
+  const command = input.trim().replace(politePrefix, '');
+  const match = command.match(/^(?:在|用|使用)([^，。！？,?]{1,30}?)(?:里面|里|中|内)\s*[,，]?\s*\S+/) ??
+    command.match(/^(?:打开|启动|进入|前往|去)\s*[,，]?\s*([^，,。；;！？?]{1,30}?)(?:这个)?(?:应用|软件|App)?\s*[,，；;]\s*\S+/i) ??
+    command.match(/^(?:please )?.+?\s+(?:in|using) (?:the )?([a-z][a-z\d '-]{0,30}?)(?: app)?[.!]?$/i);
+  return match?.[1].trim();
+}
+
 export async function resolvePhoneGoalRequest(input: string, listApps?: () => Promise<{ label: string }[]>) {
   const known = phoneGoalRequest(input);
   if (known || !listApps) return known;
   const goal = input.trim();
   if (!goal || goal.length > 180 || /怎么|如何|为什么|[?？]|[，,、；;]\s*(?:再|然后)?\s*(?:点击|点按|向下滚动|向上滚动|返回|在搜索框)/.test(goal)) return null;
-  const match = goal.match(/^(?:请|帮我|请帮我|麻烦你)?\s*(?:在|用)([^，。！？,?]{1,30}?)(?:里面|里|中|内)\s*[,，]?\s*\S+/) ??
-    goal.match(/^(?:please )?.+?\s+(?:in|using) (?:the )?([a-z][a-z\d '-]{0,30}?)(?: app)?[.!]?$/i);
-  const app = match?.[1].trim();
+  const app = explicitLauncherName(goal);
   if (!app || /^(?:地图|浏览器|maps|browser)$/i.test(app)) return null;
   try {
     const installed = await listApps();
@@ -60,6 +93,10 @@ const commonApps = [
     packages: ['com.google.android.deskclock', 'com.android.deskclock', 'com.sec.android.app.clockpackage'] },
   { labels: ['计算器', '計算器', '計算機', 'calculator'],
     packages: ['com.android.calculator2', 'com.google.android.calculator'] },
+  { labels: ['哔哩哔哩', '嗶哩嗶哩', 'b站', 'bilibili', '哔哩哔哩hd', 'bilibili hd', '哔哩哔哩国际版'],
+    packages: ['tv.danmaku.bili', 'tv.danmaku.bilibilihd', 'com.bilibili.app.in', 'com.bilibili.app.blue'] },
+  { labels: ['肯德基', '肯德基宅急送', 'kfc', 'kfc中国', 'kfc china'],
+    packages: ['com.yek.android.kfc.activitys', 'com.yumc.kfc.superapp'] },
 ];
 const normalize = (name: string) => name.trim().normalize('NFKC').toLowerCase();
 

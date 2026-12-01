@@ -14,7 +14,7 @@ internal class DeviceSemanticNavigation(
   private val pkg: String,
   private val stillInWindow: () -> Boolean
 ) : AutoCloseable {
-  class ProtectedScreen : Exception()
+  class ProtectedScreen(reason: String? = null) : Exception(reason)
   class ManualStep(message: String) : Exception(message)
   private data class Entry(val node: Node, val parent: Entry?, val depth: Int)
   private data class Target(val control: Entry, val label: Entry)
@@ -149,6 +149,65 @@ internal class DeviceSemanticNavigation(
       stopwatch + listOfNotNull(button)
     }
     return GoalPage(root.windowId, activity, controls)
+  }
+
+  fun browsePage(activity: String, goal: GoalNavigationSession): GoalPage {
+    val indexes = java.util.IdentityHashMap<Entry, Int>()
+    val nodes = entries.mapIndexedNotNull { index, entry ->
+      val n = entry.node
+      if (!eligible(n)) return@mapIndexedNotNull null
+      indexes[entry] = index
+      val bounds = Rect().also { n.getBoundsInScreen(it) }
+      val field = isSearch(n, browse = true)
+      val ime = if (field && Build.VERSION.SDK_INT >= 30) n.actionList.firstOrNull {
+        it.id == Node.AccessibilityAction.ACTION_IME_ENTER.id
+      } else null
+      BrowseNode(index, entry.parent?.let(indexes::get) ?: -1, localId(n), n.className?.toString()?.substringAfterLast('.').orEmpty(),
+        if (n.isEditable) (if (field && n.text?.toString()?.trim() == goal.target) goal.target else "") else n.text?.toString().orEmpty().take(400),
+        if (n.isEditable) "" else n.contentDescription?.toString().orEmpty().take(400), bounds.top, bounds.left,
+        n.isClickable && !n.isCheckable && n.rangeInfo == null && has(n, Node.ACTION_CLICK), n.isSelected || n.collectionItemInfo?.isSelected == true || n.isCheckable && n.isChecked,
+        n.isEditable, field, ime != null && DeviceNavigationPolicy.searchHint(ime.label), DeviceNavigationPolicy.contentList(n.className,n.collectionInfo != null),
+        browseScroll(n) != null, goalHeading(entry), navigationItem(entry),
+        n.isScrollable && (has(n, Node.AccessibilityAction.ACTION_SCROLL_UP.id) || has(n, Node.ACTION_SCROLL_BACKWARD) &&
+          !has(n, Node.AccessibilityAction.ACTION_SCROLL_LEFT.id)), ime != null && ime.label.isNullOrBlank(), n.collectionItemInfo?.rowIndex == 0)
+    }
+    val items = PhoneBrowsePolicy.project(goal.mode, goal.target, activity, nodes, goal.browse).map {
+      publicControl(it.label,it.node,it.anchor,it.click,it.selected,down=it.down).copy(role=it.role,priceFen=it.priceFen)
+    }
+    return GoalPage(root.windowId, activity, items)
+  }
+
+  private fun browseScroll(n: Node): Int? {
+    if (!n.isScrollable || n.isEditable || n.isCheckable || n.rangeInfo != null) return null
+    val down = Node.AccessibilityAction.ACTION_SCROLL_DOWN.id
+    if (has(n, down)) return down
+    return Node.ACTION_SCROLL_FORWARD.takeIf { has(n,it) && !has(n,Node.AccessibilityAction.ACTION_SCROLL_RIGHT.id) &&
+      !has(n,Node.AccessibilityAction.ACTION_SCROLL_LEFT.id) &&
+      (DeviceNavigationPolicy.contentList(n.className,n.collectionInfo != null) || n.className?.toString()?.endsWith("WebView") == true) }
+  }
+
+  fun applyBrowse(operation: GoalOperation, activity: String, goal: GoalNavigationSession): Boolean {
+    val item = operation.item ?: return false
+    val node = entries.getOrNull(item.controlIndex)?.node ?: return false
+    val anchor = entries.getOrNull(item.anchorIndex)?.node ?: return false
+    if (!stillInWindow() || !node.refresh() || !eligible(node) || !anchor.refresh() || !eligible(anchor) ||
+      item !in browsePage(activity,goal).controls || !stillInWindow()) return false
+    val acted = when (item.role) {
+      "queryField" -> operation.op == "tap" && isSearch(node, browse = true) && node.performAction(Node.ACTION_SET_TEXT,
+        Bundle().apply { putCharSequence(Node.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,goal.target) })
+      "submitSearch" -> operation.op == "tap" && if (node.isEditable) {
+        Build.VERSION.SDK_INT >= 30 && isSearch(node, browse = true) && node.text?.toString()?.trim() == goal.target &&
+          node.performAction(Node.AccessibilityAction.ACTION_IME_ENTER.id)
+      } else freshAncestor(anchor, node) && node.isClickable && node.performAction(Node.ACTION_CLICK)
+      "searchEntry", "videoResult", "comboCategory", "menuEntry" ->
+        operation.op == "tap" && node.isClickable && !node.isEditable && !node.isCheckable && !node.isPassword && freshAncestor(anchor, node) &&
+          node.performAction(Node.ACTION_CLICK)
+      "menuList" -> operation.op == "scroll" && operation.direction == "down" &&
+        browseScroll(node)?.let(node::performAction) == true
+      else -> false
+    }
+    if (acted) goal.browse.acted(item)
+    return acted
   }
 
   fun interactivePage(activity: String, task: String, resources: Resources, calculator: Boolean): GoalPage {
@@ -510,17 +569,18 @@ internal class DeviceSemanticNavigation(
       name == DeviceNavigationPolicy.normalized(node.contentDescription)
   }
 
-  private fun isSearch(node: Node): Boolean {
+  private fun isSearch(node: Node, browse: Boolean = false): Boolean {
     if (!eligible(node) || !node.isEditable || node.isPassword || !has(node, Node.ACTION_SET_TEXT)) return false
     val inputClass = node.inputType and InputType.TYPE_MASK_CLASS
     if (inputClass != InputType.TYPE_NULL && inputClass != InputType.TYPE_CLASS_TEXT) return false
     val variation = node.inputType and InputType.TYPE_MASK_VARIATION
-    if (variation !in setOf(InputType.TYPE_TEXT_VARIATION_NORMAL, InputType.TYPE_TEXT_VARIATION_FILTER)) return false
+    if (variation !in setOf(InputType.TYPE_TEXT_VARIATION_NORMAL, InputType.TYPE_TEXT_VARIATION_FILTER) &&
+      !(browse && variation == InputType.TYPE_TEXT_VARIATION_WEB_EDIT_TEXT)) return false
     val id = localId(node)
     val hint = if (Build.VERSION.SDK_INT >= 26) node.hintText else null
     return !DeviceNavigationPolicy.restrictedLabel(hint) &&
       !DeviceNavigationPolicy.restrictedLabel(node.contentDescription) &&
-      (DeviceNavigationPolicy.searchResource(id) || DeviceNavigationPolicy.searchHint(hint) ||
+      (DeviceNavigationPolicy.searchResource(id) || browse && id in setOf("search_bar_input", "searchEditText") || DeviceNavigationPolicy.searchHint(hint) ||
         DeviceNavigationPolicy.searchHint(node.contentDescription))
   }
 

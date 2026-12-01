@@ -40,6 +40,21 @@ class GoalNavigationSessionTest {
     assertNotNull(s.accept(page, k, mapOf("op" to "scroll", "direction" to "down", "id" to id), 700))
   }
 
+  @Test fun slowFirstWindowUsesElapsedTimeAndKeepsTheAbsoluteDeadline() {
+    val start = 2500L
+    val browse = GoalNavigationSession(start, "menuCompare", "套餐")
+    assertEquals(50_000L, browse.startupTimeout())
+    browse.observe(page.copy(controls = emptyList()), start + 20_000L)
+    assertEquals(30_000L, browse.transitionTimeout(start + 20_000L))
+    assertEquals(1L, browse.transitionTimeout(start + 49_999L))
+    assertEquals(0L, browse.transitionTimeout(start + 50_500L))
+    browse.observe(page, start + 51_000L)
+    assertEquals(25_000L, browse.transitionTimeout(start + 52_000L))
+    assertTrue(browse.expired(start + 120_000L))
+    assertEquals(20_000L, GoalNavigationSession(start).startupTimeout())
+    assertEquals(5_000L, GoalNavigationSession(start).transitionTimeout(start + 100))
+  }
+
   @Test fun actionLifetimeAndAbsoluteLimitsAreIndependentOfJs() {
     val s = GoalNavigationSession(0)
     for (i in 0 until 8) {

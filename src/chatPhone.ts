@@ -1,6 +1,7 @@
 import type { DeviceApp, DeviceTaskStatus } from './deviceControl';
 import { describePhoneGoal, runPhoneGoal, type GoalBridge, type GoalPlanner, type GoalResult } from './phoneGoal.ts';
-import { matchPhoneApps, phoneGoalRequest } from './phoneGoalIntent.ts';
+import { explicitLauncherName, matchPhoneApps, phoneGoalRequest } from './phoneGoalIntent.ts';
+import type { BrowseCheckpoint } from './browsePhoneGoal.ts';
 
 export type ChatPhoneDevice = GoalBridge & {
   getApps(): Promise<DeviceApp[]>;
@@ -11,7 +12,7 @@ export type ChatPhoneDevice = GoalBridge & {
 };
 
 type AppReview = { goal: string; app: DeviceApp; modelName: string | null; message: string };
-export type ChatPhoneApproval = AppReview & { kind: 'approval' };
+export type ChatPhoneApproval = AppReview & { kind: 'approval'; offerResumeVisible?: true };
 export type ChatPhonePermission = AppReview & { kind: 'permission' };
 export type ChatPhoneChoice = { kind: 'choose'; goal: string; candidates: DeviceApp[]; message: string };
 export type ChatPhonePreparation = ChatPhoneApproval | ChatPhonePermission | ChatPhoneChoice | { kind: 'blocked'; message: string };
@@ -72,9 +73,7 @@ export async function prepareChatPhone(options: PreparationOptions): Promise<Cha
   try {
     const apps = await device.getApps();
     if (signal?.aborted) return blocked('手机任务已停止。');
-    const scope = goal.match(/^(?:(?:请你?|请帮我|帮我|替我)\s*)?(?:在|用)([^，。！？,?]{1,30}?)(?:里面|里|中|内)\s*[,，]?\s*\S+/) ??
-      goal.match(/^.+?\s+(?:in|using) (?:the )?([a-z][a-z\d '-]{0,30}?)(?: app)?[.!]?$/i);
-    const scopedName = phoneGoalRequest(goal)?.app || scope?.[1]?.trim();
+    const scopedName = phoneGoalRequest(goal)?.app || explicitLauncherName(goal);
     const explicit = currentReference(scopedName) ? undefined : scopedName;
     const named = currentReference(options.app) ? undefined : options.app?.trim();
     const launch = launchName(goal);
@@ -115,7 +114,10 @@ export async function prepareChatPhone(options: PreparationOptions): Promise<Cha
     const action = launchOnly ? 'Ada 会打开「' + app.label + '」。' : 'Ada 将在前台操作「' + app.label + '」。';
     const sharing = modelName ? '确认后，本次目标、相关控件的标识、类型、短标签、状态、可见读数和最近几步操作会发送给 ' + modelName + '。' :
       launchOnly ? '' : '控件在本机处理。';
-    const receipt = options.modelName ? '结果会写回这段对话，并返回当前对话模型 ' + options.modelName + '。' : '结果会写回这段对话。';
+    const localBrowse = target?.mode === 'videoSearch' || target?.mode === 'menuCompare';
+    const receipt = !options.modelName ? '结果会写回这段对话。' : localBrowse ?
+      '结果会写回对话，之后使用 ' + options.modelName + ' 时可能作为上下文发送。' :
+      '结果会写回这段对话，并返回当前对话模型 ' + options.modelName + '。';
     return { kind: 'approval', goal, app, modelName, message: action + (launchOnly ? '' : '本次目标为「' + goal + '」。') + sharing + receipt };
   } catch {
     return blocked(signal?.aborted ? '手机任务已停止。' : '暂时读不到手机上的应用或服务状态，请稍后重试。');
@@ -129,6 +131,9 @@ type RunOptions = {
   device: ChatPhoneDevice | null;
   modelName?: string | null;
   modelPlanner?: GoalPlanner;
+  resumeBrowse?: BrowseCheckpoint;
+  resumeVisible?: boolean;
+  onBrowseCheckpoint?: (checkpoint: BrowseCheckpoint) => void;
   signal?: AbortSignal;
   onProgress?: (message: string) => void;
 };
@@ -146,6 +151,13 @@ export async function runApprovedChatPhone(options: RunOptions): Promise<GoalRes
   if (fresh.app.packageName !== approval.app.packageName || fresh.app.label !== approval.app.label ||
       fresh.modelName !== approval.modelName || fresh.message !== approval.message || (!!fresh.modelName && !options.modelPlanner))
     return result('unverified', '应用或模型信息已改变，请重新确认本次操作。');
+  if (options.resumeVisible) {
+    const plan = describePhoneGoal(fresh.goal, fresh.app.label, fresh.app.packageName);
+    if ('error' in plan || (plan.mode !== 'videoSearch' && plan.mode !== 'menuCompare'))
+      return result('unverified', '从当前页面继续仅适用于已确认的搜索视频或菜单浏览任务。');
+    if (typeof device.resumeVisibleGoalTask !== 'function')
+      return result('unverified', '当前版本的安卓导航服务无法接续原页面。可以明确选择重新打开「' + fresh.app.label + '」。');
+  }
   if (isLaunch(fresh.goal, fresh.app)) {
     try {
       await device.startTask(fresh.app.packageName, []);
@@ -157,6 +169,7 @@ export async function runApprovedChatPhone(options: RunOptions): Promise<GoalRes
   return runPhoneGoal({
     goal: fresh.goal, appLabel: fresh.app.label, packageName: fresh.app.packageName, bridge: device,
     modelPlanner: fresh.modelName ? options.modelPlanner : undefined, shareControls: !!fresh.modelName,
-    signal, onProgress: options.onProgress,
+    signal, onProgress: options.onProgress, resumeBrowse: options.resumeBrowse, resumeVisible: options.resumeVisible,
+    onBrowseCheckpoint: options.onBrowseCheckpoint,
   });
 }

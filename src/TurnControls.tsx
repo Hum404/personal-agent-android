@@ -1,6 +1,7 @@
 import React from 'react';
 import { View, StyleSheet } from 'react-native';
 import { Button, Text } from 'react-native-paper';
+import { canResume, asksToContinue, asksWhyStopped } from './chatContinuation';
 import type { ChatTask } from './chatTaskTypes';
 import type { PhoneDecision } from './chatPhoneTurn';
 import { colors } from './theme';
@@ -10,7 +11,7 @@ export function TurnControls({ task, decide, settings, resume }: Props) {
   const [showAll, setShowAll] = React.useState(false);
   const pending = task.status === 'awaiting' ? task.pending : undefined;
   if (!pending) {
-    if (task.status !== 'interrupted' && task.status !== 'stopped') return null;
+    if (!canResume(task) || asksToContinue(task.prompt) || asksWhyStopped(task.prompt)) return null;
     return <Button compact style={s.left} onPress={resume}>接着这项任务</Button>;
   }
   return <View style={s.card}>
@@ -22,7 +23,9 @@ export function TurnControls({ task, decide, settings, resume }: Props) {
       {pending.kind === 'choose' && pending.candidates.length > 6 && !showAll && <Button compact onPress={() => setShowAll(true)}>更多应用</Button>}
       {pending.kind === 'permission' && <><Button compact mode="contained-tonal" onPress={settings}>打开无障碍设置</Button>
         <Button compact onPress={() => decide({kind:'refresh'})}>我已开启</Button></>}
-      {pending.kind === 'approval' && <Button compact mode="contained" onPress={() => decide({kind:'approve'})}>允许这次操作</Button>}
+      {pending.kind === 'approval' && pending.offerResumeVisible && <Button compact mode="contained"
+        onPress={() => decide({kind:'approveVisible'})}>从上次页面继续</Button>}
+      {pending.kind === 'approval' && <Button compact mode={pending.offerResumeVisible ? 'outlined' : 'contained'} onPress={() => decide({kind:'approve'})}>{pending.offerResumeVisible ? '重新打开应用' : '允许这次操作'}</Button>}
       <Button compact onPress={() => decide({kind:'decline'})}>取消</Button>
     </View>
   </View>;

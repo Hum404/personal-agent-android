@@ -99,6 +99,7 @@ test('open-ended ordinary task accepts novel safe controls and reports only the 
     modelPlanner:makeGoalModelPlanner({config:{baseUrl:'https://api.anthropic.com/v1',model:'picked',apiKey:'fixture'}})});
   assert.equal(result.status,'observed');assert.equal(result.steps,3);assert.equal(turns,4);
   assert.match(result.message,/暖霞预览.*仍需你核对/);
+  assert.equal(result.partial,true);
   assert.deepEqual(f.calls[0],['start','fixture.puzzle','interactive',goal]);
 });
 
