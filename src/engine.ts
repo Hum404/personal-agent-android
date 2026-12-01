@@ -1,4 +1,5 @@
-import { isDeviceAction, localDeviceRequest, manualDeviceGuidance, sensitiveDeviceRequest, type DeviceAction } from './devicePlan.ts';
+import { answerInline } from './inlineTools.ts';
+import { appQuestion, isDeviceAction, localDeviceRequest, manualDeviceGuidance, sensitiveDeviceRequest, type DeviceAction } from './devicePlan.ts';
 export type { DeviceAction, DeviceStep } from './devicePlan.ts';
 
 export type SettingsScreen = 'general' | 'wifi' | 'bluetooth' | 'display';
@@ -83,13 +84,13 @@ export function validateModelConfig(config: ModelConfig): void {
   validateModelKey(config.apiKey);
 }
 
-const systemPrompt = `你是 Ada，一款安卓手机助手，使用用户的语言，默认使用简体中文。你可以聊天、回答问题或提议下面的一项手机操作。仅返回一个 JSON 对象 {"text":"给用户的简短答复","action":可选操作}，无需操作时省略 action。每次只提议一项操作。操作由用户确认后交给安卓系统，切勿声称已经执行、查询到实时结果、切换了开关或保存了事件。手机操作格式严格限于：
+const systemPrompt = `你是 Ada，一款安卓手机助手，使用用户的语言，默认使用简体中文。你可以聊天、回答问题或提议下面的一项手机操作。仅返回一个 JSON 对象 {"text":"给用户的简短答复","action":可选操作}，无需操作时省略 action。每次只提议一项操作。先展示计划供用户确认，切勿声称已经执行、查询到实时结果、切换了开关或保存了事件。优先在 Ada 对话内处理：简单算式和当前时间直接回答，普通搜索、地图和日历使用各自的专用操作。仅在用户明确指定要操控外部应用时使用 device。手机操作格式严格限于：
 {"type":"settings","screen":"general 或 wifi 或 bluetooth 或 display"} 打开系统设置页面。
-{"type":"maps","query":"用户想查看的地点"} 打开地图。
-{"type":"search","query":"搜索词"} 打开浏览器搜索。
+{"type":"maps","query":"用户想查看的地点"} 在 Ada 中预览地图位置，可由用户选择外部地图。
+{"type":"search","query":"搜索词"} 在 Ada 中查看网页搜索结果。
 {"type":"dial","number":"含可选国家代码的具体电话号码"} 打开拨号盘。
-{"type":"calendar","title":"标题","start":"含时区的 ISO 8601 时间","end":"含时区的 ISO 8601 时间"} 创建日历草稿。
-{"type":"device","app":"应用在桌面显示的名称","steps":[{"op":"tap","label":"闹钟"},{"op":"scroll","direction":"down"},{"op":"back"}]} 在同一应用内按顺序导航。steps 为空只打开应用，最多八步。tap 必须使用用户指定或能确定的可见控件名称，最多80字符。scroll 是内容向上(up)或向下(down)滚动，back 返回一级。{"op":"searchText","text":"爵士乐"} 只在目标应用已显示的搜索框中填写最多120字符的搜索词。填写不代表已提交搜索。app 最多80字符。
+{"type":"calendar","title":"标题","start":"含时区的 ISO 8601 时间","end":"含时区的 ISO 8601 时间"} 在 Ada 中核对日程，确认后写入所选日历，也可手动打开系统日历草稿。
+{"type":"device","app":"应用在桌面显示的名称","steps":[{"op":"tap","label":"闹钟"},{"op":"scroll","direction":"down"},{"op":"back"}]} 打开用户明确指定的外部应用，在该应用的可见界面中按顺序导航。steps 为空只打开应用，最多八步。tap 必须使用用户指定或能确定的可见控件名称，最多80字符。scroll 是内容向上(up)或向下(down)滚动，back 返回一级。{"op":"searchText","text":"爵士乐"} 只在目标应用已显示的搜索框中填写最多120字符的搜索词。填写不代表已提交搜索。app 最多80字符。
 设备计划会完整展示给用户确认。不得指示点坐标、执行任意按键、启动其他包、填写普通表单或替用户提交。涉及发消息、分享、付款、购买、授权、凭据、删除或其他敏感步骤时，请用户亲自完成；不得只返回该指令的一部分。无法确定目标应用、标签或搜索框时先询问。你无法看到屏幕、应用列表、联系人或短信，也不能自行挑选下一个目标。多个不相关目标先询问。日历时长缺省为一小时，并在答复中说明。操作只能来自用户本人在对话中提出的意图。`;
 
 export function modelInstructions(): string {
@@ -182,10 +183,27 @@ function cleanQuery(query: string): string {
 
 const commonPrefix = /^(?:(?:请你?|帮我|给我|替我|我(?:想要?|要))\s*)+/;
 const calendarPrefix = /^(?:(?:创建|新建|添加|安排|设置|预约|记录|提醒我|记一下|把|在)\s*)+(?:(?:一个|一项|一条|一下)\s*)?(?:(?:日历事件|日历日程|日程|日历|提醒|待办|事件|会议)(?=\s|[，,：:]|$))?[\s，,：:]*/;
-const calendarCommand = /^(?:(?:创建|新建|添加|安排|设置|预约|记录)(?:一个|一项|一条|一下)?(?:日历事件|日历|日程|提醒|待办|会议|事件)|安排|提醒我|在日历|日历|日程)/;
+const calendarCommand = /^(?:(?:创建|新建|添加|安排|设置|预约|记录)(?:一个|一项|一条|一下)?(?:日历事件|日历|日程|提醒|待办|会议|事件)|安排(?!了|的|是什么)|提醒我|在日历(?:里|中)?(?:创建|新建|安排|添加|记录)|(?:日历|日程)(?:事件)?(?:[：:\s]|$))/;
 const datePattern = /(?:(\d{4})[-年/])?(\d{1,2})[-月/](\d{1,2})[日号]?|今天|明天|后天|(?:下周|下星期|本周|这周|周|星期)[一二三四五六日天]/;
 const numberPattern = '[零〇一二两三四五六七八九十\\d]{1,3}';
 const timePattern = new RegExp('(凌晨|早上|上午|中午|下午|傍晚|晚上)?\\s*(' + numberPattern + ')(?:[：:](\\d{2})|[点时](?:钟)?(?:(半)|(' + numberPattern + ')(?:分)?)?)');
+
+const calendarQualifiers = /(?:每天|每日|每晚|每周|每星期|每月|每年|工作日|每隔|隔天|重复|循环|持续|时长|开始前|提前|半小时|小时|分钟|跨天|全天|地点|地址|备注|时区|提醒方式|邀请|参与人|参加人|结束时间|取消|改期|推迟|延后|延迟|延期|更改|修改|分别)/;
+const multipleTasks = /(?:然后|接着|随后|顺便|并且|同时|之后|再帮我|[；;]|(?:并|再|之后|[，,]\s*)(?:请|帮我|把|给|安排|总结|概括|解释|分析|比较|对比|告诉|发给|打开|查找|搜索|导航|收藏|预订|转发|分享|筛选|推荐|整理))/;
+const externalLaunch = /^(?:打开|启动|进入|切换到|(?:用|使用)(?:手机)?浏览器)/;
+
+function questionIsSearchOrMap(command: string, followup: string): boolean {
+  return /^(?:查|搜|上网|网页搜索|地图|在地图|附近|导航|找)/.test(command) || followup === prompts.search || followup === prompts.maps;
+}
+
+function isCalendarRequest(command: string): boolean {
+  if (/^(?:搜索|搜|查|地图|导航|附近|网页|拨打)/.test(command) ||
+      /什么|怎么|如何|怎么样|有没有|是否|吗[？?。]?$|[？?]$/.test(command)) return false;
+  if (calendarCommand.test(command)) return true;
+  if (!datePattern.test(command) || !timePattern.test(command)) return false;
+  const withoutTime = command.replace(datePattern, '').replace(timePattern, '').replace(/^[\s，,：:的]+/, '');
+  return calendarCommand.test(withoutTime) || /(?:添加到日历|加入日历)$/.test(command);
+}
 
 function numberValue(input: string): number {
   if (/^\d+$/.test(input)) return Number(input);
@@ -217,32 +235,33 @@ function localDate(match: RegExpMatchArray, now: Date): Date | null {
   return result;
 }
 
-function calendarReply(command: string): AgentReply {
+function calendarReply(command: string, now: Date): AgentReply {
   const date = command.match(datePattern);
   const time = command.match(timePattern);
   if (!date || !time) return { text: prompts.calendar };
-  const start = localDate(date, new Date());
+  const start = localDate(date, now);
   let hour = numberValue(time[2]);
   const minute = time[4] ? 30 : numberValue(time[3] || time[5] || '0');
-  if (!start || hour < 0 || hour > 23 || minute < 0 || minute > 59) return { text: prompts.calendar };
+  if (!start || hour < 0 || hour > 23 || (time[1] && hour > 12) || minute < 0 || minute > 59) return { text: prompts.calendar };
   if (time[1] && hour <= 12) {
     if ((hour < 12 && /下午|傍晚|晚上/.test(time[1])) || (time[1] === '中午' && hour < 11)) hour += 12;
     if (hour === 12 && /凌晨|上午|早上/.test(time[1])) hour = 0;
   }
   start.setHours(hour, minute, 0, 0);
-  const title = cleanQuery(command.replace(date[0], '').replace(time[0], '')
+  if (start.getHours() !== hour || start.getMinutes() !== minute) return { text: prompts.calendar };
+  const title = cleanQuery(command.replace(date[0], '').replace(time[0], '').replace(/^[\s，,：:]+/, '')
     .replace(commonPrefix, '').trim().replace(calendarPrefix, '').replace(/^(?:日历事件|日历|日程|提醒)(?:[：:\s]+|$)/, '')
     .replace(/^[的\s，,：:]+|(?:添加到日历|加入日历|的日程)$/g, ''));
   if (!title) return { text: prompts.calendar };
-  if (/每天|每周|每月|持续|小时|分钟|半小时/.test(title) || timePattern.test(title)) {
-    return { text: '本地模式可创建一小时的单次日程。要安排其他时段，可在日历编辑页修改，或接入模型后描述完整时间。' };
+  if (calendarQualifiers.test(command.replace(time[0], '')) || timePattern.test(title) || datePattern.test(title) || /[，,；;]|(?:一|三)刻/.test(title) || multipleTasks.test(title)) {
+    return { text: '本地模式可准备一小时的单次日程。你可以给我一个标题和开始时间，也可以在系统日历中设置其他要求。' };
   }
-  return actionReply('我准备了「' + title + '」的一小时日程。确认后可在日历中编辑并保存。', {
+  return actionReply('我准备了「' + title + '」的一小时日程。请核对时间，确认后可保存到你选择的日历。', {
     type: 'calendar', title, start: start.toISOString(), end: new Date(start.getTime() + 3600000).toISOString(),
   });
 }
 
-function localReply(messages: AgentMessage[]): AgentReply {
+function localReply(messages: AgentMessage[], now: Date): AgentReply {
   const latest = messages[messages.length - 1].content.trim();
   const command = latest.replace(commonPrefix, '').trim();
   if (/^(?:你是谁|你叫什么(?:名字)?|你的名字(?:是什么)?)[？?。！!]*$/.test(command)) {
@@ -254,8 +273,11 @@ function localReply(messages: AgentMessage[]): AgentReply {
   const previousUser = messages[messages.length - 3];
   const device = localDeviceRequest(command, followup, previousUser?.role === 'user' ? previousUser.content.trim().replace(commonPrefix, '') : '');
   if (device) return device;
-  if (calendarCommand.test(command) || datePattern.test(command) && timePattern.test(command) && !/^(?:搜索|查找|导航|地图|拨打)/.test(command)) {
-    const reply = calendarReply(command);
+  if (multipleTasks.test(command) && questionIsSearchOrMap(command, followup)) {
+    return { text: '你想先查哪个关键词或地点？我可以在 Ada 中显示搜索结果或地图预览。' };
+  }
+  if (isCalendarRequest(command)) {
+    const reply = calendarReply(command, now);
     if (followup !== prompts.calendar || reply.text !== prompts.calendar) return reply;
   }
 
@@ -267,19 +289,21 @@ function localReply(messages: AgentMessage[]): AgentReply {
     const name = { general: '系统', wifi: '无线网络', bluetooth: '蓝牙', display: '显示' }[screen];
     return actionReply('确认后打开' + name + '设置。', { type: 'settings', screen });
   }
-  const map = command.match(/^(?:在地图(?:上|里|中)?(?:查看|查找|搜索|查|找|打开)?|(?:打开|查看)?地图(?:搜索|查找|查看)?|导航(?:到|至|去)?|带我去|怎么去|路线到)\s*(.*)$/i)
+  const map = command.match(/^(?:在地图(?:上|里|中)?(?:查看|查找|搜索|查|找|打开)|(?:查看)?地图(?:搜索|查找|查看|查|搜|[：:\s]+)|导航(?:到|至|去|[：:\s]+)|带我去|怎么去(?!除)|路线到)\s*(.*)$/)
+    ?? command.match(/^(?:地图|查看地图|导航)()[。！!]?$/)
     ?? (followup !== prompts.search ? command.match(/^(?:查找|找找|找一下|找|查看)?\s*(附近的?.+)$/) : null)
     ?? command.match(/^去(.+?)(?:怎么走|的路线)[？?]?$/);
-  const search = command.match(/^(?:上网(?:搜索|查找|查一?下?)?|网页搜索|(?:用|打开)浏览器(?:搜索|查找|查一?下?)?|搜索(?:一下)?|搜(?:索|一搜|一下)?|查一下|查找)\s*(.*)$/);
+  const search = /^(?:搜索(?:引擎|算法|框|栏|功能|按钮|历史)|搜(?:狗|狐|救|集|捕))/.test(command) ? null
+    : command.match(/^(?:上网(?:搜索|查找|查一?下?)?|网页搜索|搜索(?:一下)?|搜(?:一搜|一下)?|查一下|查找)\s*(.*)$/);
   const dial = command.match(/^(?:打开拨号盘|拨打(?:电话)?|拨号(?:给)?|打电话(?:给)?|致电)\s*(.*)$/)
     ?? command.match(/^给\s*(.+?)\s*打(?:个)?电话[。！!]?$/);
   if (map || (!search && !dial && followup === prompts.maps)) {
     const query = cleanQuery(map ? map[1] : command).replace(/^附近(?:有(?:哪些|什么)|有没有)/, '附近的');
-    return query ? actionReply('确认后在地图中查找「' + query + '」。', { type: 'maps', query }) : { text: prompts.maps };
+    return query ? actionReply('可在 Ada 中预览「' + query + '」。', { type: 'maps', query }) : { text: prompts.maps };
   }
   if (search || (!dial && followup === prompts.search)) {
     const query = cleanQuery(search ? search[1] : command);
-    return query ? actionReply('确认后搜索「' + query + '」。', { type: 'search', query }) : { text: prompts.search };
+    return query ? actionReply('可在 Ada 中查看「' + query + '」的网页搜索结果。', { type: 'search', query }) : { text: prompts.search };
   }
   if (dial || followup === prompts.dial) {
     const number = cleanQuery(dial ? dial[1] : command).replace(/[ ()-]/g, '');
@@ -292,9 +316,35 @@ function localReply(messages: AgentMessage[]): AgentReply {
       parts.unshift(messages[i].content.replace(commonPrefix, ''));
       if (messages[i - 1]?.content !== prompts.calendar) break;
     }
-    return calendarReply(parts.join(' '));
+    return calendarReply(parts.join(' '), now);
   }
   return { text: '你可以说“打开时钟，点击闹钟”，或“打开音乐，点击搜索，在搜索框输入爵士乐”。我也可以打开手机设置、查地图、搜索网页、准备日程或拨号。' };
+}
+
+// A slot answer belongs to the question Ada just asked, even when it looks like a calculation.
+export function planInChat(messages: AgentMessage[], now: Date = new Date()): AgentReply | null {
+  const latest = messages[messages.length - 1];
+  if (latest?.role !== 'user' || !latest.content.trim() || latest.content.length > 1000) return null;
+  const previous = messages[messages.length - 2];
+  const question = previous?.role === 'assistant' ? previous.content : '';
+  const inFollowup = Object.values(prompts).includes(question) || question === appQuestion;
+  const command = latest.content.trim().replace(commonPrefix, '').trim();
+  if (/^(?:取消|算了|不用了|停止|cancel)[。！!]?$/i.test(command)) return null;
+  if (!inFollowup) {
+    const direct = answerInline(latest.content, now);
+    if (direct) return direct;
+  }
+  if (externalLaunch.test(command)) return null;
+  const reply = localReply(messages, now);
+  if (inFollowup && reply.action) return reply;
+  switch (reply.action?.type) {
+    case 'calendar':
+    case 'maps':
+    case 'search':
+      return reply;
+    default:
+      return null;
+  }
 }
 
 export async function planReply(messages: AgentMessage[], config?: ModelConfig | null, signal?: AbortSignal): Promise<AgentReply> {
@@ -302,5 +352,6 @@ export async function planReply(messages: AgentMessage[], config?: ModelConfig |
     throw new Error('请先输入消息。');
   }
   if (signal?.aborted) throw new Error('请求已取消。');
-  return config ? modelReply(messages, config, signal) : localReply(messages);
+  const now = new Date();
+  return planInChat(messages, now) ?? (config ? modelReply(messages, config, signal) : localReply(messages, now));
 }

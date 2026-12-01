@@ -23,7 +23,7 @@ import {
 } from 'react-native-paper';
 import { describeAction } from './actions';
 import type { AgentAction } from './engine';
-import type { Conversation, StoredMessage } from './storage';
+import type { ActionStatus, Conversation, StoredMessage } from './storage';
 import { colors as c, materialIcon, type Glyph } from './theme';
 
 type ToolStyle = { label: string; glyph: Glyph; color: string; container: string };
@@ -32,17 +32,25 @@ const phoneTools: Record<AgentAction['type'], ToolStyle> = {
   settings: { label: '系统设置', glyph: 'settings', color: c.blue, container: '#DAE9FF' },
   calendar: { label: '日历', glyph: 'event', color: '#146C2E', container: '#D9F2DF' },
   maps: { label: '地图', glyph: 'place', color: '#B3261E', container: '#FCE4E1' },
-  search: { label: '浏览器', glyph: 'search', color: '#825900', container: '#FFF0C7' },
+  search: { label: '搜索', glyph: 'search', color: '#825900', container: '#FFF0C7' },
   dial: { label: '拨号盘', glyph: 'phone', color: '#146C2E', container: '#D9F2DF' },
   device: { label: '手机操控', glyph: 'touch-app', color: c.blue, container: '#DAE9FF' },
 };
 
-const shortcuts: { type: AgentAction['type']; glyph: Glyph; label: string; prompt: string }[] = [
-  { type: 'settings', glyph: 'wifi', label: '打开 Wi-Fi 设置', prompt: '帮我打开 Wi-Fi 设置' },
-  { type: 'calendar', glyph: 'event', label: '安排日程', prompt: '明天下午三点提醒我参加读书会' },
-  { type: 'maps', glyph: 'place', label: '找附近地点', prompt: '查找附近的咖啡馆' },
-  { type: 'search', glyph: 'search', label: '搜索网页', prompt: '搜索今天的科技新闻' },
+type Shortcut = { glyph: Glyph; label: string; prompt: string; color: string; home?: boolean };
+const shortcuts: Shortcut[] = [
+  { glyph: 'calculate', label: '算一笔折扣', prompt: '计算 128 × 0.8', color: c.blue, home: true },
+  { glyph: 'event', label: '安排日程', prompt: '明天下午三点提醒我参加读书会', color: phoneTools.calendar.color, home: true },
+  { glyph: 'place', label: '找附近地点', prompt: '查找附近的咖啡馆', color: phoneTools.maps.color, home: true },
+  { glyph: 'search', label: '搜索网页', prompt: '搜索今天的科技新闻', color: phoneTools.search.color, home: true },
+  { glyph: 'schedule', label: '查看当前时间', prompt: '现在几点了？', color: c.blue },
+  { glyph: 'wifi', label: '打开 Wi-Fi 设置', prompt: '帮我打开 Wi-Fi 设置', color: c.blue },
 ];
+const statusLabels: Record<Exclude<ActionStatus, 'pending'>, string> = {
+  opened: '已打开', started: '任务已启动', cancelled: '已取消',
+  saved: '已保存到日历', saveUnconfirmed: '保存结果待核对', draftOpened: '已打开日历草稿',
+  previewed: '已在聊天内预览', externalOpened: '已在外部打开', previewedAndExternal: '已预览并在外部打开',
+};
 
 type Props = {
   chat?: Conversation;
@@ -75,8 +83,10 @@ function ActionCard({
   const tool = phoneTools[action.type];
   const info = describeAction(action);
   const glyph = action.type === 'settings' && action.screen === 'wifi' ? 'wifi' : tool.glyph;
-  const confirmLabel = action.type === 'device' ? '查看并确认' : '确认打开';
-  const openedLabel = action.type === 'device' && action.steps.length ? '任务已启动' : '已打开';
+  const isWebAction = action.type === 'maps' || action.type === 'search';
+  const confirmLabel = isWebAction ? '聊天内预览' : action.type === 'calendar' ? '查看日程' :
+    action.type === 'device' ? '查看并确认' : '确认打开';
+  const status = message.actionStatus ?? 'cancelled';
   return (
     <View style={s.actionCard}>
       <View style={[s.row, { gap: 10 }]}>
@@ -91,7 +101,8 @@ function ActionCard({
       <Text selectable style={s.detail}>
         {info.detail}
       </Text>
-      {message.actionStatus === 'pending' ? (
+      {status === 'saveUnconfirmed' && <Text style={s.detail}>请先到日历中核对这项日程，以免重复添加。</Text>}
+      {status === 'pending' ? (
         <View style={s.cardActions}>
           <Button disabled={busy} accessibilityLabel="取消" onPress={() => onCancel(message)}>
             取消
@@ -109,11 +120,14 @@ function ActionCard({
       ) : (
         <View style={[s.row, { gap: 7 }]}>
           <MaterialIcons
-            name={message.actionStatus === 'done' ? 'check-circle-outline' : 'close'}
+            name={status === 'cancelled' ? 'close' : status === 'saveUnconfirmed' ? 'info-outline' : 'check-circle-outline'}
             size={17}
             color={c.muted}
           />
-          <Text style={s.status}>{message.actionStatus === 'done' ? openedLabel : '已取消'}</Text>
+          <Text style={s.status}>{statusLabels[status]}</Text>
+          {isWebAction && status !== 'cancelled' && (
+            <Button compact disabled={busy} accessibilityLabel="再次预览" onPress={() => onConfirm(message)}>再次预览</Button>
+          )}
         </View>
       )}
     </View>
@@ -227,35 +241,35 @@ export default function Workbench(p: Props) {
             今天想从哪里开始？
           </Text>
           <View style={[s.suggestions, { marginTop: compact ? 17 : 23 }]}>
+            {shortcuts.filter((tool) => tool.home).map((tool) => (
+              <TouchableRipple
+                key={tool.label}
+                accessibilityRole="button"
+                accessibilityLabel={tool.label}
+                disabled={!canSend}
+                onPress={() => send(tool.prompt)}
+                rippleColor="#DFE8FA"
+                style={[s.pill, tool.glyph === 'calculate' && { backgroundColor: c.lightBlue }]}
+              >
+                <View style={[s.row, { gap: 8 }]}>
+                  <MaterialIcons name={tool.glyph} color={tool.color} size={19} />
+                  <Text style={s.pillText}>{tool.label}</Text>
+                </View>
+              </TouchableRipple>
+            ))}
             <TouchableRipple
               accessibilityRole="button"
               accessibilityLabel="手机操控"
               disabled={!p.ready}
               onPress={p.onDevice}
               rippleColor="#CCE0FD"
-              style={[s.pill, { backgroundColor: c.lightBlue }]}
+              style={s.pill}
             >
               <View style={[s.row, { gap: 8 }]}>
                 <MaterialIcons name="touch-app" color={c.blue} size={19} />
                 <Text style={s.pillText}>手机操控</Text>
               </View>
             </TouchableRipple>
-            {shortcuts.map((tool) => (
-              <TouchableRipple
-                key={tool.type}
-                accessibilityRole="button"
-                accessibilityLabel={tool.label}
-                disabled={!canSend}
-                onPress={() => send(tool.prompt)}
-                rippleColor="#DFE8FA"
-                style={s.pill}
-              >
-                <View style={[s.row, { gap: 8 }]}>
-                  <MaterialIcons name={tool.glyph} color={phoneTools[tool.type].color} size={19} />
-                  <Text style={s.pillText}>{tool.label}</Text>
-                </View>
-              </TouchableRipple>
-            ))}
           </View>
         </ScrollView>
       )}
@@ -291,7 +305,7 @@ export default function Workbench(p: Props) {
               icon={materialIcon('add')}
               size={24}
               iconColor={c.body}
-              accessibilityLabel="选择手机操作"
+              accessibilityLabel="选择聊天工具"
               disabled={!canSend}
               onPress={() => {
                 Keyboard.dismiss();
@@ -344,7 +358,7 @@ export default function Workbench(p: Props) {
       </View>
       <Portal>
         <Dialog visible={toolsVisible} onDismiss={() => setToolsVisible(false)} style={s.dialog}>
-          <Dialog.Title>选择手机操作</Dialog.Title>
+          <Dialog.Title>选择聊天工具</Dialog.Title>
           <Dialog.ScrollArea style={s.dialogScroll}>
             <ScrollView keyboardShouldPersistTaps="handled">
               <Drawer.Item
@@ -358,8 +372,9 @@ export default function Workbench(p: Props) {
               />
               {shortcuts.map((tool) => (
                 <Drawer.Item
-                  key={tool.type}
+                  key={tool.label}
                   label={tool.label}
+                  accessibilityLabel={tool.label}
                   icon={materialIcon(tool.glyph)}
                   disabled={!canSend}
                   onPress={() => send(tool.prompt)}

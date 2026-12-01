@@ -6,13 +6,16 @@ import { isAgentAction } from './engine';
 import { localPreferences, readModelPreferences, type ModelPreferences } from './modelPreferences';
 import type { AgentAction } from './engine';
 
+export type ActionStatus = 'pending' | 'cancelled' | 'opened' | 'started' |
+  'saved' | 'saveUnconfirmed' | 'draftOpened' | 'previewed' | 'externalOpened' | 'previewedAndExternal';
+
 export type StoredMessage = {
   id: string;
   role: 'user' | 'assistant';
   text: string;
   action?: AgentAction;
   subscriptionError?: boolean;
-  actionStatus?: 'pending' | 'done' | 'cancelled';
+  actionStatus?: ActionStatus;
 };
 
 export type Conversation = {
@@ -46,6 +49,29 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function readActionStatus(action: AgentAction, status: unknown): ActionStatus {
+  if (status === 'pending' || status === 'cancelled') return status;
+  // Builds through 1.4 stored every successful handoff as "done".
+  switch (action.type) {
+    case 'calendar':
+      if (status === 'done' || status === 'draftOpened') return 'draftOpened';
+      if (status === 'saved' || status === 'saveUnconfirmed') return status;
+      break;
+    case 'maps':
+    case 'search':
+      if (status === 'done' || status === 'externalOpened') return 'externalOpened';
+      if (status === 'previewed' || status === 'previewedAndExternal') return status;
+      break;
+    case 'device':
+      if (action.steps.length) return status === 'done' || status === 'started' ? 'started' : 'cancelled';
+      return status === 'done' || status === 'opened' ? 'opened' : 'cancelled';
+    case 'settings':
+    case 'dial':
+      if (status === 'done' || status === 'opened') return 'opened';
+  }
+  return 'cancelled';
+}
+
 function readMessage(value: unknown): StoredMessage | null {
   if (
     !isRecord(value) ||
@@ -59,12 +85,7 @@ function readMessage(value: unknown): StoredMessage | null {
   if (value.role === 'assistant' && value.subscriptionError === true) message.subscriptionError = true;
   if (value.role === 'assistant' && isAgentAction(value.action)) {
     message.action = value.action;
-    const status = value.actionStatus;
-    if (status === 'pending' || status === 'done' || status === 'cancelled') {
-      message.actionStatus = status;
-    } else {
-      message.actionStatus = 'cancelled';
-    }
+    message.actionStatus = readActionStatus(value.action, value.actionStatus);
   }
   return message;
 }

@@ -7,7 +7,7 @@ export type DeviceStep =
 export type DeviceAction = { type: 'device'; app: string; steps: DeviceStep[] };
 
 type Proposal = { text: string; action?: DeviceAction };
-const appQuestion = '你想在哪个应用里操作？请告诉我手机桌面上显示的应用名称。';
+export const appQuestion = '你想在哪个应用里操作？请告诉我手机桌面上显示的应用名称。';
 const explain = '请写出应用名称和每一步操作，例如“打开时钟，点击闹钟，向下滚动”。也可以让我在应用的搜索框中填写关键词。';
 const sensitiveReply = '这项操作涉及账户、隐私或对外提交，请在手机上亲自完成。';
 const maxSteps = 8;
@@ -85,7 +85,7 @@ const askForStep = /^(?:点击|点按|点一下|轻触|轻点|点开|点|向[上
 const joiner = /(?:[，,、；;。]\s*(?:(?:然后|接着|随后|再|并且|并)\s*)?|(?:然后|接着|随后)|(?:并且|并|再)(?=点击|点按|点开|点一下|轻触|轻点|向|往|上滑|下滑|滚动|返回|打开|启动|搜索|输入|填写|在|提交|发送|转账|支付|登录))/;
 const extraInstructions = /然后|接着|随后|顺便|帮我|点击|点按|滑动|滚动|返回上一|切换到|发给|发(?:消息|短信|邮件|微信)|发送|输入|填写|新建|创建|查找|查看(?!器)|执行|并且|再去|操作一下|关掉|关闭|调高|调低|把.+|设(?:定|置)(?:一个|闹钟)|设个|叫醒|拍(?:一|个|张|照|摄)|录(?:一|个|段|视频|音)|看(?:看|一下|照片)|播(?:放(?!器|列表)|一首)|听(?:听|一首)|删掉|搜一下|(?:打开|启动).+/;
 const looksLikeOperation = /^(?:打开|启动|进入|切换到|点击|点按|输入|填写|发送|转账|支付|删除|搜索|导航|向[上下]|返回)/;
-const legacyLaunch = /^(?:打开|进入|查看|开启)\s*(?:(?:手机|系统|安卓)的?)?(?:(?:Wi[-\s]?Fi|WLAN|无线网络|无线局域网|蓝牙|显示|亮度|网络)\s*(?:的)?(?:设置(?:页面|页|界面)?)?|设置(?:页面|页|界面)?|拨号盘|地图(?:(?:搜索|查看|查找).*)?|浏览器(?:(?:搜索|查找|查一?下?).*)?)$/i;
+const legacyLaunch = /^(?:打开|进入|查看|开启)\s*(?:(?:手机|系统|安卓)的?)?(?:(?:Wi[-\s]?Fi|WLAN|无线网络|无线局域网|蓝牙|显示|亮度|网络)\s*(?:的)?(?:设置(?:页面|页|界面)?)?|设置(?:页面|页|界面)?|拨号盘)$/i;
 
 function unquote(value: string): string {
   const pairs: Record<string, string> = { '“': '”', '「': '」', '『': '』', '"': '"', "'": "'" };
@@ -130,8 +130,13 @@ export function localDeviceRequest(command: string, lastAssistant: string, lastU
   if (lastAssistant === appQuestion && visibleName(text) && !looksLikeOperation.test(text)) {
     text = '打开' + text + (askForStep.test(lastUser) ? '，' + lastUser : '');
   }
+  // The user explicitly requested an external app. Keep its search steps inside that app.
+  const mapOrBrowser = text.match(/^(?:打开|启动|进入)(地图|浏览器)(?:查找|查看|查一下|查)\s*(.+)$/);
+  if (mapOrBrowser) text = '打开' + mapOrBrowser[1] + '，搜索' + mapOrBrowser[2];
+  const browser = text.match(/^(?:用|使用)(?:手机)?浏览器(?:搜索|查找|查一下)\s*(.+)$/);
+  if (browser) text = '打开浏览器，搜索' + browser[1];
   const inApp = text.match(/^在(.+?)(?:里|中|内)(?:面)?\s*搜索(.+)$/);
-  if (inApp) text = '打开' + inApp[1] + '，搜索' + inApp[2];
+  if (inApp && inApp[1] !== '地图') text = '打开' + inApp[1] + '，搜索' + inApp[2];
   let parts = text.split(joiner).map(s => s.trim());
   if (!launch.test(parts[0])) {
     if (askForStep.test(parts[0])) return { text: sensitiveDeviceRequest(text) ? sensitiveReply : appQuestion };

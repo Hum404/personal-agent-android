@@ -21,11 +21,13 @@ import { StatusBar } from 'expo-status-bar';
 
 import Workbench from './src/Workbench';
 import DeviceTaskDialog from './src/DeviceTaskDialog';
-import type { DeviceAction, DeviceApp } from './src/deviceControl';
+import type { DeviceApp } from './src/deviceControl';
+import { CalendarSaveDialog } from './src/CalendarSaveDialog';
+import ChatWebPreview from './src/ChatWebPreview';
 import { SettingsScreen, HistoryScreen } from './src/SecondaryScreens';
 import { colors, materialIcon, navigationTheme, paperTheme } from './src/theme';
 import { executeAction } from './src/actions';
-import { planReply } from './src/engine';
+import { planInChat, planReply, type AgentAction, type AgentReply } from './src/engine';
 import { isClaudeEndpoint, planClaudeReply } from './src/claudeApi';
 import { localPreferences, type ModelPreferences } from './src/modelPreferences';
 import { chatGpt, supportsChatGpt } from './src/chatGpt';
@@ -36,10 +38,23 @@ import {
   saveConversations,
   saveModelPreferences,
   type Conversation,
+  type ActionStatus,
   type StoredMessage,
 } from './src/storage';
 
 type Routes = { Workbench: undefined; History: undefined; Settings: undefined };
+type ActionTarget = { chatId: string; messageId: string };
+type Review = { action: null } | (ActionTarget & {
+  action: Extract<AgentAction, { type: 'device' | 'calendar' | 'maps' | 'search' }>;
+});
+function withActionStatus(chats: Conversation[], target: ActionTarget, status: ActionStatus, text?: string): Conversation[] {
+  return chats.map((chat) => {
+    if (chat.id !== target.chatId) return chat;
+    const messages = chat.messages.map((m) => m.id === target.messageId ? { ...m, actionStatus: status } : m);
+    if (text) messages.push({ role: 'assistant', id: makeId(), text });
+    return { ...chat, messages, updatedAt: Date.now() };
+  });
+}
 const Stack = createNativeStackNavigator<Routes>();
 const nav = createNavigationContainerRef<Routes>();
 const titles = { Workbench: 'Ada', History: '对话记录', Settings: '模型设置' };
@@ -91,9 +106,8 @@ function Header({
 
 function Shell() {
   const [menuOpen, setMenuOpen] = useState(false);
-  const [deviceReview, setDeviceReview] = useState<
-    null | 'browse' | { action: DeviceAction; chatId: string; messageId: string }
-  >(null);
+  const [review, setReview] = useState<Review | null>(null);
+  const reviewRef = useRef<Review | null>(null);
   const [chats, setChats] = useState<Conversation[]>([]);
   const chatsRef = useRef<Conversation[]>([]);
   const [preferences, setPreferences] = useState<ModelPreferences>(localPreferences);
@@ -130,14 +144,18 @@ function Shell() {
       for (const ctrl of requests.current.values()) ctrl.abort();
     };
   }, []);
-  const mutate = useCallback((fn: (old: Conversation[]) => Conversation[]) => {
+  const applyChange = useCallback((fn: (old: Conversation[]) => Conversation[]) => {
     const next = fn(chatsRef.current);
     chatsRef.current = next;
     setChats(next);
+    return next;
+  }, []);
+  const mutate = useCallback((fn: (old: Conversation[]) => Conversation[]) => {
+    const next = applyChange(fn);
     if (historyReadable.current) {
       void saveConversations(next).catch(() => setError('本次更改未能保存到设备。'));
     }
-  }, []);
+  }, [applyChange]);
   function selectChat(id: string | null) {
     activeRef.current = id;
     setActive(id);
@@ -160,7 +178,7 @@ function Shell() {
   }
   useEffect(() => {
     const listener = BackHandler.addEventListener('hardwareBackPress', () => {
-      if (deviceReview) return false;
+      if (reviewRef.current) return false;
       if (menuOpen) {
         setMenuOpen(false);
         return true;
@@ -172,7 +190,7 @@ function Shell() {
       return false;
     });
     return () => listener.remove();
-  }, [menuOpen, deviceReview]);
+  }, [menuOpen]);
   const chat = chats.find((v) => v.id === active);
   const updateChat = (id: string, fn: (v: Conversation) => Conversation) =>
     mutate((old) => old.map((v) => (v.id === id ? fn(v) : v)));
@@ -210,14 +228,17 @@ function Shell() {
           (config || subscription) && m.action
             ? m.text + '\n手机操作记录 ' + JSON.stringify({
                 action: m.action,
-                status: m.action.type === 'device' && m.action.steps.length && m.actionStatus === 'done'
-                  ? 'started' : m.actionStatus,
+                status: m.actionStatus,
               })
             : m.text,
       }));
-      let result;
-      if (cancelling && previous.some((m, i) => m.actionStatus !== current?.messages[i].actionStatus)) {
-        result = { text: '已取消这段对话中待确认的操作。' };
+      let result: AgentReply;
+      const inChat = cancelling ? {
+        text: previous.some((m, i) => m.actionStatus !== current?.messages[i].actionStatus)
+          ? '已取消这段对话中待确认的操作。' : '当前没有待取消的操作。',
+      } : planInChat(history);
+      if (inChat) {
+        result = inChat;
       } else if (subscription) {
         result = await planSubscriptionReply(
           history,
@@ -265,65 +286,83 @@ function Shell() {
     if (activeRef.current === id) selectChat(null);
     mutate((old) => old.filter((v) => v.id !== id));
   }
-  function browseDevice() {
+  function openReview(next: Review) {
     Keyboard.dismiss();
     setMenuOpen(false);
-    setDeviceReview('browse');
+    reviewRef.current = next;
+    setReview(next);
   }
-  function closeDeviceReview() {
-    if (deviceReview && deviceReview !== 'browse') locked.current.delete(deviceReview.messageId);
-    setDeviceReview(null);
+  function browseDevice() {
+    if (!reviewRef.current) openReview({ action: null });
   }
-  function deviceStarted(app: DeviceApp) {
-    if (deviceReview && deviceReview !== 'browse') {
-      const { action, chatId, messageId } = deviceReview;
-      const text = action.steps.length
-        ? '已启动「' + app.label + '」的任务，请在应用内逐步确认。'
-        : '已打开「' + app.label + '」。';
-      updateChat(chatId, (v) => ({
-        ...v,
-        updatedAt: Date.now(),
-        messages: [
-          ...v.messages.map((m) => m.id === messageId ? { ...m, actionStatus: 'done' as const } : m),
-          { role: 'assistant', id: makeId(), text },
-        ],
-      }));
-    } else {
-      setError('已打开「' + app.label + '」。');
+  function closeReview(current: Review) {
+    if (reviewRef.current !== current) return;
+    if (current.action) locked.current.delete(current.messageId);
+    reviewRef.current = null;
+    setReview(null);
+  }
+  function recordOutcome(target: ActionTarget, status: ActionStatus, text?: string) {
+    const current = chatsRef.current.find((c) => c.id === target.chatId)?.messages.find((m) => m.id === target.messageId);
+    if (!current) return;
+    const previous = current.actionStatus;
+    if ((previous === 'previewed' && status === 'externalOpened') || (previous === 'externalOpened' && status === 'previewed')) {
+      status = 'previewedAndExternal';
+    } else if (previous !== 'pending' && !(previous === 'saveUnconfirmed' && status === 'saved')) {
+      return;
     }
-    closeDeviceReview();
+    mutate((old) => withActionStatus(old, target, status, text));
+  }
+  async function beforeCalendarInsert(current: Review) {
+    if (reviewRef.current !== current || !('chatId' in current) || current.action.type !== 'calendar' || !historyReadable.current) {
+      throw new Error('未能保存日程操作记录。');
+    }
+    const message = chatsRef.current.find((c) => c.id === current.chatId)?.messages.find((m) => m.id === current.messageId);
+    if (message?.actionStatus !== 'pending') throw new Error('此日程已提交过保存请求。');
+    // If Android kills Ada after insertion, the restored card must not offer the same write again.
+    const snapshot = applyChange((old) => withActionStatus(old, current, 'saveUnconfirmed'));
+    try {
+      await saveConversations(snapshot);
+    } catch {
+      mutate((old) => withActionStatus(old, current, 'pending'));
+      throw new Error('未能保存日程操作记录。');
+    }
+    if (reviewRef.current !== current) throw new Error('日程确认已关闭。');
+  }
+  function finishReview(current: Review, status: ActionStatus, text?: string) {
+    if (reviewRef.current !== current || !current.action) return;
+    recordOutcome(current, status, text);
+    closeReview(current);
+  }
+  function deviceStarted(current: Review, app: DeviceApp) {
+    if (reviewRef.current !== current) return;
+    if (current.action?.type === 'device') {
+      const hasSteps = current.action.steps.length > 0;
+      const text = hasSteps ? '已启动「' + app.label + '」的任务，请在应用内逐步确认。' : '已打开「' + app.label + '」。';
+      finishReview(current, hasSteps ? 'started' : 'opened', text);
+    } else if (!current.action) {
+      setError('已打开「' + app.label + '」。');
+      closeReview(current);
+    }
   }
   async function confirm(msg: StoredMessage) {
-    if (
-      !chat ||
-      !msg.action ||
-      locked.current.has(msg.id) ||
-      chatsRef.current.find((v) => v.id === chat.id)?.messages.find((m) => m.id === msg.id)
-        ?.actionStatus !== 'pending'
-    )
-      return;
-    const id = chat.id;
+    if (!chat || reviewRef.current || locked.current.has(msg.id)) return;
+    const current = chatsRef.current.find((c) => c.id === chat.id)?.messages.find((m) => m.id === msg.id);
+    const action = current?.action;
+    if (!action) return;
+    const canReopen = (action.type === 'search' || action.type === 'maps') &&
+      (current.actionStatus === 'previewed' || current.actionStatus === 'externalOpened' || current.actionStatus === 'previewedAndExternal');
+    if (current.actionStatus !== 'pending' && !canReopen) return;
+    const target = { chatId: chat.id, messageId: msg.id };
     locked.current.add(msg.id);
-    if (msg.action.type === 'device') {
-      Keyboard.dismiss();
-      setDeviceReview({ action: msg.action, chatId: id, messageId: msg.id });
+    if (action.type !== 'settings' && action.type !== 'dial') {
+      openReview({ action, ...target });
       return;
     }
     rerender((v) => v + 1);
     try {
-      const result = await executeAction(msg.action);
-      if (result.status === 'opened') {
-        updateChat(id, (v) => ({
-          ...v,
-          updatedAt: Date.now(),
-          messages: [
-            ...v.messages.map((m) => (m.id === msg.id ? { ...m, actionStatus: 'done' as const } : m)),
-            { role: 'assistant', id: makeId(), text: result.message },
-          ],
-        }));
-      } else {
-        setError(result.message);
-      }
+      const result = await executeAction(action);
+      if (result.status === 'opened') recordOutcome(target, 'opened', result.message);
+      else setError(result.message);
     } finally {
       locked.current.delete(msg.id);
       rerender((v) => v + 1);
@@ -453,12 +492,24 @@ function Shell() {
           </Dialog.Actions>
         </Dialog>
       </Portal>
-      {deviceReview && (
-        <DeviceTaskDialog
-          action={deviceReview === 'browse' ? null : deviceReview.action}
-          onStarted={deviceStarted}
-          onDismiss={closeDeviceReview}
-        />
+      {review && (!review.action || review.action.type === 'device') && (
+        <DeviceTaskDialog action={review.action} onStarted={(app) => deviceStarted(review, app)}
+          onDismiss={() => closeReview(review)} />
+      )}
+      {review?.action?.type === 'calendar' && (
+        <CalendarSaveDialog action={review.action} onDismiss={() => finishReview(review, 'cancelled')}
+          onWillSave={() => beforeCalendarInsert(review)}
+          onSaved={(message) => finishReview(review, 'saved', message)}
+          onDraftOpened={(message) => finishReview(review, 'draftOpened', message)} />
+      )}
+      {review?.action && (review.action.type === 'search' || review.action.type === 'maps') && (
+        <ChatWebPreview action={review.action} onDismiss={() => closeReview(review)}
+          onPreviewed={() => {
+            if (reviewRef.current === review) recordOutcome(review, 'previewed');
+          }}
+          onExternalOpened={() => {
+            if (reviewRef.current === review) recordOutcome(review, 'externalOpened');
+          }} />
       )}
       <Snackbar
         visible={!!error}
