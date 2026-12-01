@@ -22,10 +22,14 @@ import {
 } from 'react-native-paper';
 import { describeAction } from './actions';
 import { getAgent, getSkill, type AgentId, type AgentProfile, type SkillDefinition } from './agentSkills';
-import { Enter, ThinkingDots, useReducedMotion } from './motion';
+import { Arrival, RoleFadeThrough, SkillSlot, ThinkingDots, useReducedMotion } from './motion';
 import type { AgentAction } from './engine';
 import type { ActionStatus, Conversation, StoredMessage } from './storage';
 import { colors as c, materialIcon, type Glyph } from './theme';
+
+// Keep these references stable so Paper's icon transition only runs on a real change.
+const sendIcon = materialIcon('arrow-upward');
+const stopIcon = materialIcon('stop');
 
 type ToolStyle = { label: string; glyph: Glyph; color: string; container: string };
 
@@ -249,13 +253,13 @@ export default function Workbench(p: Props) {
         >
           {p.chat.messages.map((message, index) =>
             message.role === 'user' ? (
-              <Enter key={message.id} style={s.userBubble} play={index >= firstNew} reduced={reduced}>
+              <Arrival key={message.id} kind="sent" style={s.userBubble} play={index >= firstNew} reduced={reduced}>
                 <Text selectable style={s.chatText}>
                   {message.text}
                 </Text>
-              </Enter>
+              </Arrival>
             ) : (
-              <Enter key={message.id} style={s.reply} play={index >= firstNew} reduced={reduced}>
+              <Arrival key={message.id} kind="reply" style={s.reply} play={index >= firstNew} reduced={reduced}>
                 <View style={[s.row, { alignItems: 'flex-start', gap: 10 }]}>
                   <StudioGlyph name={message.agentId?.startsWith('custom-agent-') ? 'person-outline' : getAgent(message.agentId).icon} size={22} color={styleFor(message.agentId ?? 'ada').ink} />
                   <View style={{ flex: 1, gap: 3 }}>
@@ -281,7 +285,7 @@ export default function Workbench(p: Props) {
                     onCancel={p.onCancel}
                   />
                 )}
-              </Enter>
+              </Arrival>
             ),
           )}
           {p.working && (
@@ -300,12 +304,15 @@ export default function Workbench(p: Props) {
             { paddingTop: compact ? 22 : Math.min(90, height * 0.09) },
           ]}
         >
-          <Enter key={p.agentId} reduced={reduced} play={animateAgent} style={s.welcomeBody}>
-            <Text style={[s.hello, { color: persona.ink }]}>{p.agentId === 'ada' ? '你好' : p.agent.name}</Text>
-            <Text accessibilityRole="header" style={[s.headline, { fontSize: compact ? 28 : 32, lineHeight: compact ? 38 : 44 }]}>
-              {persona.headline}
-            </Text>
-            <View style={[s.suggestions, { marginTop: compact ? 18 : 24 }]}>
+          <View style={s.welcomeBody}>
+            <RoleFadeThrough identity={p.agentId} reduced={reduced} play={animateAgent}>
+              <Text style={[s.hello, { color: persona.ink }]}>{p.agentId === 'ada' ? '你好' : p.agent.name}</Text>
+              <Text accessibilityRole="header" style={[s.headline, { fontSize: compact ? 28 : 32, lineHeight: compact ? 38 : 44 }]}>
+                {persona.headline}
+              </Text>
+            </RoleFadeThrough>
+            <Arrival key={p.agentId} kind="suggestions" reduced={reduced} play={animateAgent}
+              style={[s.suggestions, { marginTop: compact ? 18 : 24 }]}>
               {skillSuggestions.slice(0, p.agentId === 'ada' ? 1 : 3).map(skill => (
                 <Suggestion key={skill.id} label={skill.name} disabled={!canSend}
                   icon={<StudioGlyph name={skill.icon} color={persona.ink} size={21} />}
@@ -320,14 +327,14 @@ export default function Workbench(p: Props) {
                 <Suggestion label="手机操控" disabled={!p.ready} onPress={p.onDevice}
                   icon={<MaterialIcons name="touch-app" color={c.blue} size={21} />} />
               )}
-            </View>
-          </Enter>
+            </Arrival>
+          </View>
         </ScrollView>
       )}
       <View style={s.composeArea}>
         <View style={[s.composer, focused && { borderColor: '#A8C7FA' }]}>
-          {p.skill && (
-            <Enter key={p.skill.id} play={sameThread} reduced={reduced} distance={5} style={s.skillContext}>
+          <SkillSlot play={sameThread || submittedNewThread.current} reduced={reduced}>
+            {p.skill && <View style={s.skillContext}>
               <View style={s.armed}>
                 <StudioGlyph name={p.skill.icon} color={persona.ink} size={17} />
                 <Text numberOfLines={1} style={[s.armedName, { color: persona.ink }]}>{p.skill.name}</Text>
@@ -335,8 +342,8 @@ export default function Workbench(p: Props) {
                   style={s.clearSkill} onPress={p.onClearSkill} />
               </View>
               {needsModel && <Text style={s.skillHint}>连接模型后即可使用此技能</Text>}
-            </Enter>
-          )}
+            </View>}
+          </SkillSlot>
           <TextInput
             accessibilityLabel="输入指令"
             value={draft}
@@ -366,12 +373,14 @@ export default function Workbench(p: Props) {
           <View style={s.toolbar}>
             <TouchableRipple accessibilityRole="button" accessibilityLabel={'切换 Agent，当前为' + p.agent.name}
               disabled={!canSend} onPress={() => { Keyboard.dismiss(); p.onOpenAgents(); }}
-              rippleColor="#D4E2F6" style={[s.agentPill, { backgroundColor: persona.tint }]}>
-              <Enter key={p.agentId} play={animateAgent} reduced={reduced} distance={4} style={s.agentInner}>
-                <StudioGlyph name={p.agent.icon} color={persona.ink} size={17} />
-                <Text numberOfLines={1} style={[s.controlText, { color: persona.ink }]}>{p.agent.name}</Text>
-                <MaterialIcons name="arrow-drop-down" size={16} color={persona.ink} />
-              </Enter>
+              rippleColor="#D4E2F6" style={[s.agentPill, { width: width < 350 ? 107 : 128 }]}>
+              <RoleFadeThrough identity={p.agentId} play={animateAgent} reduced={reduced}>
+                <View style={[s.agentInner, { backgroundColor: persona.tint }]}>
+                  <StudioGlyph name={p.agent.icon} color={persona.ink} size={17} />
+                  <Text numberOfLines={1} style={[s.controlText, { color: persona.ink }]}>{p.agent.name}</Text>
+                  {width >= 350 && <MaterialIcons name="arrow-drop-down" size={16} color={persona.ink} />}
+                </View>
+              </RoleFadeThrough>
             </TouchableRipple>
             <TouchableRipple accessibilityRole="button" accessibilityLabel="选择技能" disabled={!canSend}
               onPress={() => { Keyboard.dismiss(); p.onOpenSkills(); }} style={s.skillsButton}>
@@ -394,30 +403,21 @@ export default function Workbench(p: Props) {
                 </> : <MaterialIcons name="tune" size={19} color={c.body} />}
               </View>
             </TouchableRipple>}
-            {p.working ? (
-              <IconButton
-                icon={materialIcon('stop')}
-                accessibilityLabel="停止生成"
-                size={21}
-                iconColor={c.white}
-                containerColor={c.blue}
-                style={s.sendButton}
-                onPress={p.onStop}
-              />
-            ) : needsModel ? (
+            {needsModel && !p.working ? (
               <Button mode="contained" compact accessibilityLabel="选择模型以使用技能" disabled={!p.ready}
                 onPress={() => { Keyboard.dismiss(); p.onSettings(); }}>选择模型</Button>
             ) : (
               <IconButton
-                icon={materialIcon('arrow-upward')}
-                accessibilityLabel="发送指令"
+                animated={!reduced}
+                icon={p.working ? stopIcon : sendIcon}
+                accessibilityLabel={p.working ? '停止生成' : '发送指令'}
                 size={21}
-                disabled={!hasSendableDraft}
+                disabled={!p.working && !hasSendableDraft}
                 iconColor={c.white}
-                containerColor={hasSendableDraft ? c.blue : '#E0E9F7'}
+                containerColor={p.working || hasSendableDraft ? c.blue : '#E0E9F7'}
                 theme={{ colors: { surfaceDisabled: '#D6E5FC', onSurfaceDisabled: '#577396' } }}
                 style={s.sendButton}
-                onPress={() => send(draft)}
+                onPress={p.working ? p.onStop : () => send(draft)}
               />
             )}
           </View>
@@ -542,8 +542,8 @@ const s = StyleSheet.create({
   clearSkill: { margin: 0, width: 34, height: 34 },
   toolbar: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', columnGap: 2, rowGap: 2, paddingHorizontal: 3 },
   toolbarSpace: { flexGrow: 1 },
-  agentPill: { borderRadius: 24, maxWidth: '39%', paddingHorizontal: 9, minHeight: 39, justifyContent: 'center' },
-  agentInner: { flexDirection: 'row', gap: 4, alignItems: 'center' },
+  agentPill: { borderRadius: 24, maxWidth: '43%', overflow: 'hidden', backgroundColor: '#EDF2F8' },
+  agentInner: { minHeight: 39, paddingHorizontal: 7, flexDirection: 'row', gap: 4, alignItems: 'center', justifyContent: 'center' },
   controlText: { fontSize: 13, fontWeight: '500', color: c.body, flexShrink: 1 },
   skillsButton: { borderRadius: 20, paddingHorizontal: 7, justifyContent: 'center', minHeight: 40 },
   toolButton: { margin: 0, width: 35, height: 40 },

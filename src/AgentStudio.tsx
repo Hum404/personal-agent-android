@@ -1,11 +1,14 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { Keyboard, Platform, ScrollView, StyleSheet, useWindowDimensions, View } from 'react-native';
+import React, { useLayoutEffect, useRef, useState } from 'react';
+import { Keyboard, ScrollView, StyleSheet, useWindowDimensions, View } from 'react-native';
 import MaterialIcons from '@expo/vector-icons/MaterialIcons';
-import { Button, Dialog, IconButton, Portal, SegmentedButtons, Text, TextInput, TouchableRipple } from 'react-native-paper';
+import { Button, IconButton, Text, TextInput, TouchableRipple } from 'react-native-paper';
 import { AGENTS, BUILTIN_SKILLS, getAgents, getSkills, type AgentId, type AgentProfile, type CustomAgent, type CustomSkill, type SkillDefinition } from './agentSkills';
 import { colors as c, materialIcon, type Glyph } from './theme';
 
-type Tab = 'agents' | 'skills';
+import { StudioSheet, StudioPages, StudioTabs, type StudioTab } from './StudioSheet';
+import { useReducedMotion } from './motion';
+
+type Tab = StudioTab;
 type InputHandle = React.ComponentRef<typeof TextInput>;
 
 type Props = {
@@ -39,17 +42,21 @@ function glyph(name: string, fallback: Glyph): Glyph {
 }
 
 export function AgentStudio(props: Props) {
-  return props.visible ? <StudioPanel key={props.initialTab} {...props} /> : null;
+  const reduced = useReducedMotion();
+  const backRef = useRef<() => void>(() => {});
+  return <StudioSheet visible={props.visible} reduced={reduced} onBack={() => backRef.current()}
+    renderPanel={session => <StudioPanel key={session} {...props} reduced={reduced} backRef={backRef} />} />;
 }
 
 function StudioPanel({ initialTab, agentId, customAgents, customSkills, onSelectAgent, onSelectSkill,
-  onSaveCustom, onDeleteCustom, onSaveAgent, onDeleteAgent, onDismiss }: Props) {
-  const { height, width, fontScale } = useWindowDimensions();
+  onSaveCustom, onDeleteCustom, onSaveAgent, onDeleteAgent, onDismiss, reduced, backRef, visible }: Props & { reduced: boolean; backRef: React.RefObject<() => void> }) {
+  const { width, fontScale } = useWindowDimensions();
   const [tab, setTab] = useState<Tab>(initialTab);
   const [editor, setEditor] = useState<Editor | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const lock = useRef(false);
+  const exiting = useRef(false);
   const instructionInput = useRef<InputHandle>(null);
   const mounted = useRef(true);
   const compact = width < 360 || fontScale > 1.2;
@@ -57,30 +64,29 @@ function StudioPanel({ initialTab, agentId, customAgents, customSkills, onSelect
   const personalAgents = getAgents(customAgents).filter(agent => agent.id.startsWith('custom-agent-'));
   const label = editor?.kind === 'agent' ? ' Agent' : '技能';
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
 
   function back() {
-    if (lock.current) return;
+    if (lock.current || exiting.current || !visible) return;
     Keyboard.dismiss();
     setError('');
     if (editor?.confirmDelete) setEditor({ ...editor, confirmDelete: false });
     else if (editor) setEditor(null);
-    else onDismiss();
+    else completeSelection(onDismiss);
   }
 
-  useEffect(() => {
-    if (Platform.OS !== 'web') return;
-    function escape(event: KeyboardEvent) {
-      if (event.key !== 'Escape' || event.isComposing) return;
-      event.preventDefault();
-      back();
-    }
-    window.addEventListener('keydown', escape);
-    return () => window.removeEventListener('keydown', escape);
-  }, [editor, onDismiss]);
+  // Both escape/back and outside taps return one level before dismissing the sheet.
+  useLayoutEffect(() => { backRef.current = back; });
+
+  function completeSelection(callback: () => void) {
+    if (exiting.current || lock.current || !visible) return;
+    exiting.current = true;
+    Keyboard.dismiss();
+    callback();
+  }
 
   function openEditor(kind: 'agent' | 'skill', id?: string) {
     Keyboard.dismiss();
@@ -139,7 +145,7 @@ function StudioPanel({ initialTab, agentId, customAgents, customSkills, onSelect
     return (
       <View key={skill.id} style={s.skillRow}>
         <TouchableRipple style={s.skillSelect} accessibilityRole="button" accessibilityLabel={'使用技能 ' + skill.name}
-          onPress={() => onSelectSkill(skill)}>
+          onPress={() => completeSelection(() => onSelectSkill(skill))}>
           <View style={s.rowInner}>
             {!compact && <MaterialIcons name={glyph(skill.icon, 'bookmark-border')} size={21} color={c.blue} accessible={false} />}
             <View style={s.details}>
@@ -163,7 +169,7 @@ function StudioPanel({ initialTab, agentId, customAgents, customSkills, onSelect
       ? agentColors[agent.id] : { tint: '#D9E9F3', ink: '#32647D' };
     return (
       <View key={agent.id} style={[s.agent, selected && s.selected]}>
-        <TouchableRipple onPress={() => onSelectAgent(agent.id)} style={s.agentSelect}
+        <TouchableRipple onPress={() => completeSelection(() => onSelectAgent(agent.id))} style={s.agentSelect}
           accessibilityRole="radio" accessibilityState={{ checked: selected }} accessibilityLabel={'切换到 ' + agent.name}
           accessibilityHint={agent.description}>
           <View style={s.rowInner}>
@@ -187,25 +193,17 @@ function StudioPanel({ initialTab, agentId, customAgents, customSkills, onSelect
   const heading = editor ? (editor.confirmDelete ? '删除' : editor.existing ? '编辑' : '新建') + label + (editor.confirmDelete ? '？' : '') : 'Agent 与技能';
   const fieldLabel = editor?.kind === 'agent' ? 'Agent ' : '技能';
   return (
-    <Portal>
-      <Dialog visible onDismiss={back} dismissable={!busy} dismissableBackButton={!busy}
-        style={[s.sheet, { maxHeight: Math.max(160, height - 60) }]}>
+    <>
         <View style={s.header}>
           {editor && <IconButton icon={materialIcon('arrow-back')} size={21} accessibilityLabel="返回" disabled={busy} onPress={back} />}
           <Text accessibilityRole="header" style={s.heading}>{heading}</Text>
           {!editor && <IconButton icon={materialIcon('close')} size={21} accessibilityLabel="关闭" onPress={back} />}
         </View>
-        {!editor && (
-          <SegmentedButtons value={tab} onValueChange={setTab}
-            style={[s.segment, compact && s.segmentCompact]}
-            buttons={[
-              { value: 'agents', label: 'Agent', accessibilityLabel: 'Agent', checkedColor: '#123D74' },
-              { value: 'skills', label: '技能', accessibilityLabel: '技能', checkedColor: '#123D74' },
-            ]} />
-        )}
-        <Dialog.ScrollArea style={[s.area, compact && s.areaCompact]}>
+        {!editor && <StudioTabs tab={tab} onChange={setTab} reduced={reduced} />}
+        <StudioPages page={editor ? editor.id + (editor.confirmDelete ? '/delete' : '/edit') : tab}
+          rank={editor ? (editor.confirmDelete ? 3 : 2) : (tab === 'agents' ? 0 : 1)} reduced={reduced}>
           <ScrollView key={editor ? editor.id + String(editor.confirmDelete) : tab} keyboardShouldPersistTaps="handled"
-            contentContainerStyle={s.list} showsVerticalScrollIndicator>
+            style={s.scroll} contentContainerStyle={[s.list, compact && s.listCompact]} showsVerticalScrollIndicator>
             {editor ? (
               editor.confirmDelete ? (
                 <Text style={s.body}>要删除「{(editor.kind === 'agent' ? customAgents : customSkills).find(item => item.id === editor.id)?.name ?? editor.name}」吗？</Text>
@@ -247,32 +245,28 @@ function StudioPanel({ initialTab, agentId, customAgents, customSkills, onSelect
             )}
             {!!error && <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={s.error}>{error}</Text>}
           </ScrollView>
-        </Dialog.ScrollArea>
+        </StudioPages>
         {editor && (
-          <Dialog.Actions style={s.actions}>
+          <View style={s.actions}>
             <Button disabled={busy} accessibilityLabel="取消" onPress={back}>取消</Button>
             <Button mode="contained" loading={busy} disabled={busy} accessibilityLabel={editor.confirmDelete ? '确认删除' : '保存' + label}
               buttonColor={editor.confirmDelete ? '#B3261E' : c.blue} onPress={commit}>
               {editor.confirmDelete ? '确认删除' : '保存' + label}
             </Button>
-          </Dialog.Actions>
+          </View>
         )}
-      </Dialog>
-    </Portal>
+    </>
   );
 }
 
 export default AgentStudio;
 
 const s = StyleSheet.create({
-  sheet: { width: '92%', maxWidth: 460, marginHorizontal: 0, alignSelf: 'center', backgroundColor: '#F2F6FC' },
-  header: { flexDirection: 'row', alignItems: 'center', gap: 4, paddingTop: 12, paddingLeft: 18, paddingRight: 9, marginBottom: 4 },
+  header: { flexDirection: 'row', alignItems: 'center', gap: 4, paddingLeft: 22, paddingRight: 13, marginBottom: 2, minHeight: 48 },
   heading: { flex: 1, color: c.ink, fontSize: 23, lineHeight: 31, fontWeight: '500' },
-  segment: { marginHorizontal: 20, marginBottom: 12 },
-  segmentCompact: { marginHorizontal: 12 },
-  area: { paddingHorizontal: 20, minHeight: 0, borderTopWidth: 0, borderBottomWidth: 0, marginBottom: 3 },
-  areaCompact: { paddingHorizontal: 12 },
-  list: { paddingTop: 6, paddingBottom: 18, gap: 7 },
+  scroll: { flex: 1, minHeight: 0 },
+  list: { paddingTop: 6, paddingBottom: 18, gap: 7, paddingHorizontal: 20 },
+  listCompact: { paddingHorizontal: 14 },
   rowInner: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   details: { flex: 1, minWidth: 0 },
   agent: { flexDirection: 'row', alignItems: 'center', backgroundColor: c.white, borderRadius: 16, borderWidth: 1, borderColor: '#E0E5EB' },
@@ -293,5 +287,5 @@ const s = StyleSheet.create({
   hint: { color: c.muted, fontSize: 13, lineHeight: 19 },
   error: { color: '#B3261E', fontSize: 14, lineHeight: 21 },
   left: { alignSelf: 'flex-start' },
-  actions: { flexWrap: 'wrap', rowGap: 4 },
+  actions: { flexDirection: 'row', justifyContent: 'flex-end', alignItems: 'center', flexWrap: 'wrap', gap: 8, paddingHorizontal: 18, paddingVertical: 6 },
 });
