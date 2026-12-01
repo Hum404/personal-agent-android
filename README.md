@@ -45,7 +45,7 @@
 
 **Claude 官方 API** 使用 Anthropic Console 组织的 API 密钥。选择「Claude API」后，Ada 从 Anthropic 的模型接口读取模型 ID，并将对话发送到官方 Messages API。符合条件的组织已领取的订阅附带 API 额度按 Anthropic 账单规则抵扣，额度用尽后的支出取决于组织的账单设置。Claude.ai 个人聊天额度与 API 额度分别计算。[Anthropic 订阅附带 API 额度说明](https://platform.claude.com/docs/en/about-claude/api-credits-for-subscribers)
 
-如果已识别的服务商没有返回可用列表，Ada 会尝试从 models.dev 获取该服务商的公开目录。界面会标出目录来源和服务商的错误信息。公共目录中的名称不能证明你的账号有调用权限。自定义代理可直接返回自己的列表，也可手填模型 ID。API 密钥只用于你配置的服务商，公共目录请求不携带密钥和对话。模型列表获取逻辑参考了 [Aether 的模型目录客户端](https://github.com/Zhou-Shilin/Aether/blob/fec4a7395ed0febef993d077314e98cb697d0489/app/src/main/java/com/zhousl/aether/data/ProviderModelCatalogClient.kt#L55-L71)。
+如果已识别的服务商没有返回可用列表，Ada 会尝试从 models.dev 获取该服务商的公开目录。界面会标出目录来源和服务商的错误信息。公共目录中的名称不能证明你的账号有调用权限。自定义代理可直接返回自己的列表，也可手填模型 ID。API 密钥只用于你配置的服务商，公共目录请求不携带密钥和对话。
 
 连接后，请求从设备直达你配置的服务商，包含当前对话最近最多 24 条消息、提议的操作及其状态、设备当前时间。请求失败时会在对话中提示原因。可选择「移除配置并切换至本地」来删除配置。
 
