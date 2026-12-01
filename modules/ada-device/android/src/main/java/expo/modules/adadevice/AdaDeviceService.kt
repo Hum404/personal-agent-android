@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
+import android.content.res.Resources
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -14,6 +15,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.View.MeasureSpec
@@ -29,8 +31,9 @@ import android.widget.ScrollView
 @Suppress("DEPRECATION")
 class AdaDeviceService : AccessibilityService() {
   private data class Task(
-    val pkg: String, val label: String, val steps: List<NavigationStep>,
+    val pkg: String, val label: String, val steps: List<NavigationStep>, val goal: GoalNavigationSession? = null,
     var step: Int = 0, var entered: Boolean = false, var allowManual: Boolean = false,
+    var interactiveResources: Resources? = null, var calculator: Boolean = false,
     var hint: String = "", var lastWindow: Int = -1, var windowClass: String = ""
   )
 
@@ -39,6 +42,8 @@ class AdaDeviceService : AccessibilityService() {
 
   private var task: Task? = null
   private val main = Handler(Looper.getMainLooper())
+  private var lastGoal: String? = null
+  private val absoluteExpiry = Runnable { finish("stopped", "目标导航已达到两分钟时限。") }
   private val expiry = Runnable { finish("stopped", "导航已超时，请回到 Ada 重新开始。") }
   private var recheckPending = false
   private val earlyRecheck = Runnable { updateForeground(settled = false) }
@@ -69,7 +74,7 @@ class AdaDeviceService : AccessibilityService() {
     serviceInfo = info
   }
 
-  private fun arm(pkg: String, label: String, raw: List<Map<String, String>>) {
+  private fun arm(pkg: String, label: String, steps: List<NavigationStep>, goal: GoalNavigationSession? = null) {
     check(task == null) { "已有导航任务，请先停止它。" }
     check(unlocked()) { "请先解锁手机。" }
     require(canTarget(this, pkg) && DeviceNavigationPolicy.validText(label, 80)) { "不能在此应用中启动导航。" }
@@ -77,7 +82,12 @@ class AdaDeviceService : AccessibilityService() {
     require(launchers.any { it.activityInfo?.packageName == pkg && it.activityInfo.exported && it.activityInfo.enabled }) {
       "未找到应用的可用启动入口。"
     }
-    val current = Task(pkg, label.trim(), DeviceNavigationPolicy.parse(raw))
+    val current = Task(pkg, label.trim(), steps, goal)
+    if (goal?.mode == "interactive") {
+      current.interactiveResources = packageManager.getResourcesForApplication(pkg)
+      val system = packageManager.getApplicationInfo(pkg, 0).flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
+      current.calculator = system && pkg in setOf("com.android.calculator2", "com.google.android.calculator")
+    }
     task = current
     try {
       val filter = IntentFilter(Intent.ACTION_SCREEN_OFF)
@@ -88,6 +98,7 @@ class AdaDeviceService : AccessibilityService() {
       record("waiting", current, "等待目标应用打开。")
       watchWindows(true)
       main.postDelayed(expiry, 20_000)
+      if (goal != null) main.postDelayed(absoluteExpiry, 120_000)
     } catch (e: RuntimeException) {
       finish("stopped", "导航未能启动。")
       throw e
@@ -104,6 +115,7 @@ class AdaDeviceService : AccessibilityService() {
         return
       }
       if (name.isNotBlank()) {
+        if (current.windowClass != name || current.lastWindow != event.windowId) current.goal?.invalidate()
         current.windowClass = name
         current.lastWindow = event.windowId
       }
@@ -120,6 +132,7 @@ class AdaDeviceService : AccessibilityService() {
       }
       val root = focusedTarget(current)
       if (root == null) {
+        current.goal?.invalidate()
         hidePanel()
         if (current.entered) {
           if (settled) finish("stopped", "未能确认目标应用的前台窗口，导航已停止。")
@@ -140,7 +153,7 @@ class AdaDeviceService : AccessibilityService() {
       if (!current.entered) {
         current.entered = true
         renewTimeout()
-        record("active", current, "请在目标应用内逐步确认。")
+        record("active", current, if (current.goal == null) "请在目标应用内逐步确认。" else "正在核对目标应用的导航控件。")
       }
       showPanel(current)
     } catch (_: LeftTarget) {
@@ -195,6 +208,49 @@ class AdaDeviceService : AccessibilityService() {
     if (task !== current || !unlocked()) return false
     val root = focusedTarget(current) ?: return false
     return try { root.windowId == id } finally { root.recycle() }
+  }
+
+  private fun <T> withGoalScreen(id: String, body: (Task, GoalNavigationSession, DeviceSemanticNavigation, GoalPage, Long) -> T): T? {
+    check(Looper.myLooper() == Looper.getMainLooper())
+    val current = task ?: return null
+    val goal = current.goal ?: return null
+    if (goal.id != id) return null
+    val now = SystemClock.elapsedRealtime()
+    if (goal.expired(now) || !unlocked()) {
+      finish("stopped", "屏幕已锁定或导航已超时。")
+      return null
+    }
+    if (!current.entered || goal.settling(now)) return null
+    try {
+      val root = focusedTarget(current)
+      if (root == null || panel?.isShown != true) {
+        root?.recycle()
+        goal.invalidate()
+        updateForeground(settled = false)
+        return null
+      }
+      val window = root.windowId
+      return DeviceSemanticNavigation(root, current.pkg) { sameWindow(current, window) }.use { screen ->
+        screen.inspect()
+        val page = if (goal.mode == "interactive")
+          screen.interactivePage(current.windowClass, goal.target, checkNotNull(current.interactiveResources), current.calculator)
+        else screen.goalPage(current.windowClass, goal.mode, goal.target)
+        if (!sameWindow(current, window) || panel?.isShown != true) {
+          goal.invalidate()
+          return@use null
+        }
+        body(current, goal, screen, page, SystemClock.elapsedRealtime())
+      }
+    } catch (_: LeftTarget) {
+      finish("stopped", "已离开目标应用或打开其他窗口，导航已停止。")
+    } catch (_: DeviceSemanticNavigation.ProtectedScreen) {
+      finish("stopped", "当前窗口需要你手动操作，目标导航已停止。")
+    } catch (_: DeviceSemanticNavigation.ManualStep) {
+      finish("stopped", "当前页面无法安全识别，请手动导航。")
+    } catch (_: RuntimeException) {
+      finish("stopped", "当前页面已不可用，目标导航已停止。")
+    }
+    return null
   }
 
   private fun confirm(current: Task, stepIndex: Int, manual: Boolean) {
@@ -255,7 +311,10 @@ class AdaDeviceService : AccessibilityService() {
   private fun finish(state: String, message: String) {
     val current = task ?: return
     task = null
+    lastGoal = current.goal?.id
+    current.goal?.invalidate()
     record(state, current, message)
+    main.removeCallbacks(absoluteExpiry)
     main.removeCallbacks(expiry)
     main.removeCallbacks(earlyRecheck)
     main.removeCallbacks(recheck)
@@ -278,8 +337,9 @@ class AdaDeviceService : AccessibilityService() {
   private fun dp(value: Int) = (resources.displayMetrics.density * value + 0.5f).toInt()
 
   private fun showPanel(current: Task) {
-    val index = current.step
-    val key = listOf(current.pkg, index, current.allowManual, current.hint, top)
+    val goal = current.goal
+    val index = goal?.count ?: current.step
+    val key = listOf(current.pkg, index, current.allowManual, current.hint, top, goal != null)
     if (panelState == key) return
     hidePanel()
     val box = LinearLayout(this).apply {
@@ -296,9 +356,9 @@ class AdaDeviceService : AccessibilityService() {
       this.text = value; textSize = 14f; isAllCaps = false; minWidth = 0; minimumWidth = 0
       setTextColor(0xff0b57d0.toInt()); setPadding(dp(8), 0, dp(8), 0)
       filterTouchesWhenObscured = true
-      setOnClickListener { if (task === current && current.step == index) click() }
+      setOnClickListener { if (task === current && (goal?.count ?: current.step) == index) click() }
     }
-    val title = text("Ada · ${current.label} · ${index + 1}/${current.steps.size}", 14f)
+    val title = text(if (goal == null) "Ada · ${current.label} · ${index + 1}/${current.steps.size}" else "Ada · ${current.label} · 目标导航", 14f)
     title.setTypeface(null, Typeface.BOLD)
     title.maxLines = 2
     title.ellipsize = TextUtils.TruncateAt.END
@@ -308,7 +368,8 @@ class AdaDeviceService : AccessibilityService() {
     // Keep both the full proposed query and the controls accessible with large fonts or in landscape.
     val detail = LinearLayout(this).apply {
       orientation = LinearLayout.VERTICAL
-      addView(text(current.steps[index].display(), 17f))
+      if (goal == null) addView(text(current.steps[index].display(), 17f))
+      else if (current.hint.isEmpty()) addView(text("正在查看可用的导航控件", 16f))
       if (current.hint.isNotBlank()) addView(text(current.hint, 14f))
     }
     val scroller = object : ScrollView(this) {
@@ -323,8 +384,10 @@ class AdaDeviceService : AccessibilityService() {
     box.addView(scroller)
     val row = LinearLayout(this).apply { gravity = Gravity.END or Gravity.CENTER_VERTICAL }
     row.addView(button("停止") { finish("stopped", "你已停止导航。") })
-    if (current.allowManual) row.addView(button("我已手动完成") { confirm(current, index, true) })
-    row.addView(button(if (current.allowManual) "重试" else "执行此步") { confirm(current, index, false) })
+    if (goal == null) {
+      if (current.allowManual) row.addView(button("我已手动完成") { confirm(current, index, true) })
+      row.addView(button(if (current.allowManual) "重试" else "执行此步") { confirm(current, index, false) })
+    }
     box.addView(row)
     val params = WindowManager.LayoutParams(-1, -2, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
       WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
@@ -354,12 +417,73 @@ class AdaDeviceService : AccessibilityService() {
     @Volatile private var snapshot: Map<String, Any?> = mapOf(
       "state" to "idle", "packageName" to null, "appName" to null, "stepIndex" to 0, "stepCount" to 0, "message" to ""
     )
+    private fun observation(state: String, message: String) = mapOf<String, Any?>(
+      "state" to state, "revision" to "", "items" to emptyList<Any>(), "message" to message
+    )
     fun connected() = singleton != null
     fun status(): Map<String, Any?> = snapshot
     fun start(targetPackage: String, targetLabel: String, steps: List<Map<String, String>>) {
       check(Looper.myLooper() == Looper.getMainLooper())
       val service = checkNotNull(singleton) { "请先启用 Ada 应用内导航辅助功能。" }
-      service.arm(targetPackage, targetLabel, steps)
+      service.arm(targetPackage, targetLabel, DeviceNavigationPolicy.parse(steps))
+    }
+    fun startGoal(targetPackage: String, targetLabel: String, mode: String, target: String): String {
+      check(Looper.myLooper() == Looper.getMainLooper())
+      val service = checkNotNull(singleton) { "请启用 Ada 应用内导航辅助服务。" }
+      require(mode in setOf("navigate", "startStopwatch", "pauseStopwatch", "interactive")) { "不支持此目标操作。" }
+      if (mode == "interactive") {
+        require(targetPackage != DeviceNavigationPolicy.SETTINGS && !InteractiveGoalPolicy.protectedApp(targetPackage) &&
+          InteractiveGoalPolicy.allowedGoal(target)) { "这个应用或目标需要你亲自操作。" }
+      } else if (mode != "navigate") {
+        require(targetPackage in setOf("com.android.deskclock", "com.google.android.deskclock")) { "仅支持系统时钟的秒表。" }
+        val flags = service.packageManager.getApplicationInfo(targetPackage, 0).flags
+        require(flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0) { "请选择预装的系统时钟。" }
+      }
+      require(mode == "interactive" || GoalNavigationPolicy.publicLabel(target, false) != null || GoalNavigationPolicy.userPage(target)) { "请输入简短、可公开的页面名称。" }
+      val goal = GoalNavigationSession(SystemClock.elapsedRealtime(), mode, target)
+      service.arm(targetPackage, targetLabel, emptyList(), goal)
+      return goal.id
+    }
+    fun observeGoal(sessionId: String): Map<String, Any?> {
+      val service = singleton
+      service?.withGoalScreen(sessionId) { _, goal, _, page, now -> goal.observe(page, now) }?.let { return it }
+      val current = service?.task?.goal
+      return if (current?.id == sessionId) observation("waiting", "正在等待目标应用页面稳定。")
+      else observation("stopped", if (service?.lastGoal == sessionId) snapshot["message"].toString() else "导航会话已结束。")
+    }
+    fun applyGoal(sessionId: String, revision: String, decision: Map<String, String>): Boolean {
+      val service = singleton ?: return false
+      return service.withGoalScreen(sessionId) { current, goal, screen, page, now ->
+        val operation = goal.accept(page, revision, decision, now) ?: return@withGoalScreen false
+        val acted = if (operation.op == "back") {
+          service.sameWindow(current, page.window) && service.performGlobalAction(GLOBAL_ACTION_BACK)
+        } else if (goal.mode == "interactive") {
+          screen.applyInteractive(operation, goal.target, checkNotNull(current.interactiveResources), current.calculator)
+        } else screen.applyGoal(operation, goal.mode, goal.target)
+        current.hint = if (!acted) "页面已变化，正在重新查看。" else when (operation.op) {
+          "tap" -> "已点击「${operation.item?.label}」，正在核对页面。"
+          "scroll" -> "已滚动列表，正在核对页面。"
+          else -> "已返回，正在核对页面。"
+        }
+        record("active", current, current.hint)
+        service.updateForeground(settled = false)
+        acted
+      } ?: false
+    }
+    fun finishGoal(sessionId: String, message: String) {
+      val service = checkNotNull(singleton) { "导航服务已结束。" }
+      val verified = service.withGoalScreen(sessionId) { _, goal, _, page, now ->
+        if (!goal.currentEquals(page, now)) return@withGoalScreen false
+        // Only a short user-facing summary is retained; no page text or model-supplied commands are used.
+        val result = message.trim().takeIf { DeviceNavigationPolicy.validText(it, 180) } ?: "目标导航已结束。"
+        service.finish("completed", result)
+        true
+      }
+      check(verified == true) { "当前前台页面已变化，无法确认导航结果。" }
+    }
+    fun stopGoal(sessionId: String) {
+      val service = singleton ?: return
+      if (service.task?.goal?.id == sessionId) service.finish("stopped", "目标导航已停止。")
     }
     fun stop() {
       check(Looper.myLooper() == Looper.getMainLooper())
@@ -367,7 +491,8 @@ class AdaDeviceService : AccessibilityService() {
     }
     private fun record(state: String, current: Task, message: String) {
       snapshot = mapOf("state" to state, "packageName" to current.pkg, "appName" to current.label,
-        "stepIndex" to current.step.coerceAtMost(current.steps.lastIndex), "stepCount" to current.steps.size, "message" to message)
+        "stepIndex" to (current.goal?.count ?: current.step.coerceAtMost(current.steps.lastIndex)),
+        "stepCount" to (if (current.goal == null) current.steps.size else 0), "message" to message)
     }
     fun canTarget(context: Context, packageName: String): Boolean {
       if (packageName.isBlank() || packageName == context.packageName || DeviceNavigationPolicy.blockedPackage(packageName)) return false

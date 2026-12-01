@@ -178,7 +178,9 @@ export function decodeReply(content: unknown, userText?: string, context?: Skill
   return { text: result.text.trim().slice(0, 24000), action: result.action };
 }
 
-async function modelReply(messages: AgentMessage[], config: ModelConfig, signal?: AbortSignal, context?: SkillContext): Promise<AgentReply> {
+export async function requestCompatibleText(
+  history: AgentMessage[], system: string, config: ModelConfig, signal?: AbortSignal,
+): Promise<string> {
   validateModelConfig(config);
   if (signal?.aborted) throw new Error('请求已取消。');
   const controller = new AbortController();
@@ -188,14 +190,13 @@ async function modelReply(messages: AgentMessage[], config: ModelConfig, signal?
   try {
     const response = await fetch(modelServiceRoot(config.baseUrl) + '/chat/completions', {
       method: 'POST',
+      credentials: 'omit',
+      redirect: 'error',
       headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + config.apiKey.trim() },
       signal: controller.signal,
       body: JSON.stringify({
         model: config.model.trim(),
-        messages: [
-          { role: 'system', content: modelInstructions(context) },
-          ...recentMessages(messages, context),
-        ],
+        messages: [{ role: 'system', content: system }, ...history],
       }),
     });
     if (!response.ok) {
@@ -209,7 +210,9 @@ async function modelReply(messages: AgentMessage[], config: ModelConfig, signal?
     } catch {
       throw new Error('服务返回的内容无法读取，请检查服务地址。');
     }
-    return decodeReply(payload?.choices?.[0]?.message?.content, messages[messages.length - 1].content, context);
+    const raw = payload?.choices?.[0]?.message?.content;
+    if (typeof raw !== 'string' || !raw.trim()) throw new Error('模型返回了空内容，请重试。');
+    return raw;
   } catch (error) {
     if (signal?.aborted) throw new Error('请求已取消。');
     if (controller.signal.aborted) throw new Error('等待模型响应超时，请稍后重试。');
@@ -430,7 +433,10 @@ export async function planReply(messages: AgentMessage[], config?: ModelConfig |
   const now = new Date();
   const direct = planInChat(messages, now, context);
   if (direct) return direct;
-  if (config) return modelReply(messages, config, signal, context);
+  if (config) {
+    const raw = await requestCompatibleText(recentMessages(messages, context), modelInstructions(context), config, signal);
+    return decodeReply(raw, messages[messages.length - 1].content, context);
+  }
   if (context?.skill) return { text: offerSkillSetup(context.skill) };
   return localReply(messages, now, context);
 }

@@ -39,7 +39,7 @@ const phoneTools: Record<AgentAction['type'], ToolStyle> = {
   maps: { label: '地图', glyph: 'place', color: '#B3261E', container: '#FCE4E1' },
   search: { label: '搜索', glyph: 'search', color: '#825900', container: '#FFF0C7' },
   dial: { label: '拨号盘', glyph: 'phone', color: '#146C2E', container: '#D9F2DF' },
-  device: { label: '手机操控', glyph: 'touch-app', color: c.blue, container: '#DAE9FF' },
+  device: { label: '逐步操控', glyph: 'touch-app', color: c.blue, container: '#DAE9FF' },
 };
 
 type Shortcut = { glyph: Glyph; label: string; prompt: string; color: string; home?: boolean };
@@ -78,6 +78,7 @@ type Props = {
   onCancel: (message: StoredMessage) => void;
   onSettings: () => void;
   onDevice: () => void;
+  onPhoneGoal: () => void;
 };
 
 function ActionCard({
@@ -234,6 +235,12 @@ export default function Workbench(p: Props) {
     p.onSend(text);
   }
 
+  function openPhoneGoal() {
+    Keyboard.dismiss();
+    setToolsVisible(false);
+    p.onPhoneGoal();
+  }
+
   return (
     <KeyboardAvoidingView style={s.screen} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
       {p.chat ? (
@@ -311,8 +318,20 @@ export default function Workbench(p: Props) {
                 {persona.headline}
               </Text>
             </RoleFadeThrough>
+            <TouchableRipple accessibilityRole="button" accessibilityLabel="操控手机"
+              accessibilityHint="选择应用，告诉 Ada 你想完成什么。" disabled={!p.ready}
+              rippleColor="#C4D9F8" onPress={openPhoneGoal} style={s.phoneGoal}>
+              <View style={s.phoneGoalRow}>
+                <View style={s.phoneDisc}><MaterialIcons name="touch-app" size={23} color="#17579F" accessible={false} /></View>
+                <View style={{ flex: 1 }}>
+                  <Text style={s.phoneTitle}>操控手机</Text>
+                  <Text style={s.phoneDetail}>选择应用，告诉 Ada 你想完成什么。</Text>
+                </View>
+                <MaterialIcons name="arrow-forward" size={21} color="#17579F" accessible={false} />
+              </View>
+            </TouchableRipple>
             <Arrival key={p.agentId} kind="suggestions" reduced={reduced} play={animateAgent}
-              style={[s.suggestions, { marginTop: compact ? 18 : 24 }]}>
+              style={s.suggestions}>
               {skillSuggestions.slice(0, p.agentId === 'ada' ? 1 : 3).map(skill => (
                 <Suggestion key={skill.id} label={skill.name} disabled={!canSend}
                   icon={<StudioGlyph name={skill.icon} color={persona.ink} size={21} />}
@@ -323,10 +342,6 @@ export default function Workbench(p: Props) {
                   icon={<MaterialIcons name={tool.glyph} color={tool.color} size={21} />}
                   onPress={() => send(tool.prompt)} />
               ))}
-              {!p.skill && p.agentId === 'ada' && (
-                <Suggestion label="手机操控" disabled={!p.ready} onPress={p.onDevice}
-                  icon={<MaterialIcons name="touch-app" color={c.blue} size={21} />} />
-              )}
             </Arrival>
           </View>
         </ScrollView>
@@ -371,7 +386,7 @@ export default function Workbench(p: Props) {
             }}
           />
           <View style={s.toolbar}>
-            <TouchableRipple accessibilityRole="button" accessibilityLabel={'切换 Agent，当前为' + p.agent.name}
+            <TouchableRipple accessibilityRole="button" accessibilityLabel={'切换对话角色，当前为' + p.agent.name}
               disabled={!canSend} onPress={() => { Keyboard.dismiss(); p.onOpenAgents(); }}
               rippleColor="#D4E2F6" style={[s.agentPill, { width: width < 350 ? 107 : 128 }]}>
               <RoleFadeThrough identity={p.agentId} play={animateAgent} reduced={reduced}>
@@ -390,7 +405,7 @@ export default function Workbench(p: Props) {
               </View>
             </TouchableRipple>
             <IconButton icon={materialIcon('add')} size={20} iconColor={c.body} accessibilityLabel="选择聊天工具"
-              style={s.toolButton} disabled={!canSend || !!p.skill}
+              style={s.toolButton} disabled={!canSend}
               onPress={() => { Keyboard.dismiss(); setToolsVisible(true); }} />
             <View style={s.toolbarSpace} />
             {!needsModel && <TouchableRipple accessibilityRole="button" accessibilityLabel={'选择模型，当前为' + modelName}
@@ -429,9 +444,15 @@ export default function Workbench(p: Props) {
           <Dialog.ScrollArea style={s.dialogScroll}>
             <ScrollView keyboardShouldPersistTaps="handled">
               <Drawer.Item
-                label="手机操控"
-                accessibilityLabel="手机操控"
+                label="操控手机"
+                accessibilityLabel="操控手机"
                 icon={materialIcon('touch-app')}
+                onPress={openPhoneGoal}
+              />
+              <Drawer.Item
+                label="逐步操控"
+                accessibilityLabel="逐步操控"
+                icon={materialIcon('format-list-numbered')}
                 onPress={() => {
                   setToolsVisible(false);
                   p.onDevice();
@@ -443,7 +464,7 @@ export default function Workbench(p: Props) {
                   label={tool.label}
                   accessibilityLabel={tool.label}
                   icon={materialIcon(tool.glyph)}
-                  disabled={!canSend}
+                  disabled={!canSend || !!p.skill || !!draft.trim()}
                   onPress={() => send(tool.prompt)}
                 />
               ))}
@@ -474,6 +495,14 @@ const s = StyleSheet.create({
   welcomeBody: { alignSelf: 'stretch' },
   hello: { fontSize: 16, lineHeight: 26, fontWeight: '500', marginBottom: 3 },
   headline: { color: c.ink, fontWeight: '400', letterSpacing: -0.6 },
+  phoneGoal: {
+    width: '100%', maxWidth: 460, alignSelf: 'flex-start', marginTop: 20, marginBottom: 12, borderRadius: 20,
+    backgroundColor: '#DCEAFE', paddingVertical: 17, paddingHorizontal: 15,
+  },
+  phoneGoalRow: { flexDirection: 'row', alignItems: 'center', gap: 12 },
+  phoneDisc: { width: 41, height: 41, alignItems: 'center', justifyContent: 'center', borderRadius: 15, backgroundColor: '#F1F6FF' },
+  phoneTitle: { fontSize: 18, fontWeight: '600', lineHeight: 25, color: '#13365C' },
+  phoneDetail: { fontSize: 13, lineHeight: 19, color: '#365575', marginTop: 2 },
   suggestions: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, maxWidth: 460 },
   pill: {
     borderRadius: 18, paddingHorizontal: 13, minHeight: 50, justifyContent: 'center',

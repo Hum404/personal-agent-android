@@ -110,25 +110,31 @@ export async function getClaudeModels(apiKey: string, signal?: AbortSignal): Pro
 export async function planClaudeReply(
   messages: AgentMessage[], config: ModelConfig, signal?: AbortSignal, context?: SkillContext,
 ): Promise<AgentReply> {
-  if (!isClaudeEndpoint(config.baseUrl)) throw new Error('请使用 Claude 官方 API 服务地址。');
-  validateModelConfig(config);
   if (signal?.aborted) throw new Error('请求已取消。');
   if (context?.skill?.kind === 'offline') {
     const direct = planInChat(messages, undefined, context);
     if (direct) return direct;
   }
-  const history = recentMessages(messages, context);
+  const raw = await requestClaudeText(recentMessages(messages, context), modelInstructions(context), config, signal);
+  return decodeReply(raw, messages[messages.length - 1].content, context);
+}
+
+export async function requestClaudeText(
+  history: AgentMessage[], system: string, config: ModelConfig, signal?: AbortSignal,
+): Promise<string> {
+  if (!isClaudeEndpoint(config.baseUrl)) throw new Error('请使用 Claude 官方 API 服务地址。');
+  validateModelConfig(config);
   const firstUser = history.findIndex(message => message.role === 'user');
   if (firstUser < 0 || history[history.length - 1].role !== 'user') throw new Error('请先输入一条消息。');
   return withDeadline(60_000, signal, async activeSignal => {
     const result = await requestJson(origin + '/v1/messages', config.apiKey, activeSignal, {
       model: config.model.trim(),
       max_tokens: 2048,
-      system: modelInstructions(context),
+      system,
       messages: history.slice(firstUser),
     });
     if (result.type !== 'message' || result.role !== 'assistant') throw new Error('Claude API 返回了无效的消息。');
-    if (result.stop_reason === 'refusal') return { text: 'Claude 无法完成这项请求。' };
+    if (result.stop_reason === 'refusal') return 'Claude 无法完成这项请求。';
     if (result.stop_reason === 'max_tokens' || result.stop_reason === 'model_context_window_exceeded') {
       throw new Error('Claude 的回复超出长度限制，请缩短请求后重试。');
     }
@@ -138,6 +144,6 @@ export async function planClaudeReply(
     const text = result.content.flatMap(part =>
       isObject(part) && part.type === 'text' && typeof part.text === 'string' ? [part.text] : [],
     ).join('');
-    return decodeReply(text, messages[messages.length - 1].content, context);
+    return text;
   });
 }

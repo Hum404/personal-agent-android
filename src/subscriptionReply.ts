@@ -7,7 +7,7 @@ import {
   type AgentReply,
 } from './engine.ts';
 
-type PlanTransport = {
+export type PlanTransport = {
   reply(
     model: string,
     instructions: string,
@@ -100,7 +100,15 @@ export async function planSubscriptionReply(
     const direct = planInChat(messages, undefined, context);
     if (direct) return direct;
   }
-  const history = recentMessages(messages, context);
+  const raw = await requestSubscriptionText(recentMessages(messages, context), modelInstructions(context), model, transport, signal);
+  return decodeReply(raw, latest.content, context);
+}
+
+export async function requestSubscriptionText(
+  history: AgentMessage[], system: string, model: string, transport: PlanTransport, signal?: AbortSignal,
+): Promise<string> {
+  if (!model.trim()) throw new Error('请选择订阅模型。');
+  if (signal?.aborted) throw new Error('请求已取消。');
   const id = Date.now().toString(36) + '-' + (++sequence).toString(36);
   const cancel = () => {
     void transport.cancel(id).catch(() => {});
@@ -108,12 +116,12 @@ export async function planSubscriptionReply(
   signal?.addEventListener('abort', cancel);
   let raw: string;
   try {
-    raw = await transport.reply(model.trim(), modelInstructions(context), history, id);
+    raw = await transport.reply(model.trim(), system, history, id);
   } catch (error) {
     throw new Error(signal?.aborted ? '请求已取消。' : subscriptionErrorMessage(error));
   } finally {
     signal?.removeEventListener('abort', cancel);
   }
   if (signal?.aborted) throw new Error('请求已取消。');
-  return decodeReply(raw, latest.content, context);
+  return raw;
 }

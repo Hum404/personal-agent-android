@@ -26,7 +26,10 @@ import {
   getAgent, getSkill, type AgentId, type CustomAgent, type CustomSkill, type SkillDefinition,
 } from './src/agentSkills';
 import DeviceTaskDialog from './src/DeviceTaskDialog';
-import type { DeviceApp } from './src/deviceControl';
+import { deviceControl, type DeviceApp } from './src/deviceControl';
+import PhoneGoalDialog from './src/PhoneGoalDialog';
+import { makeGoalModelPlanner, runPhoneGoal } from './src/phoneGoal';
+import { resolvePhoneGoalRequest } from './src/phoneGoalIntent';
 import { CalendarSaveDialog } from './src/CalendarSaveDialog';
 import ChatWebPreview from './src/ChatWebPreview';
 import { SettingsScreen, HistoryScreen } from './src/SecondaryScreens';
@@ -52,6 +55,7 @@ import {
 
 type Routes = { Workbench: undefined; History: undefined; Settings: undefined };
 type ActionTarget = { chatId: string; messageId: string };
+type GoalEditor = { initialGoal: string; app?: string; fromChat?: { id: string; prompt: string } };
 type Review = { action: null } | (ActionTarget & {
   action: Extract<AgentAction, { type: 'device' | 'calendar' | 'maps' | 'search' }>;
 });
@@ -124,6 +128,8 @@ function Shell({ reducedMotion }: { reducedMotion: boolean }) {
   const [newChatAgent, setNewChatAgent] = useState<AgentId>('ada');
   const [skillId, setSkillId] = useState<string | null>(null);
   const [review, setReview] = useState<Review | null>(null);
+  const [goalEditor, setGoalEditor] = useState<GoalEditor | null>(null);
+  const goalReceipt = useRef<ActionTarget | null>(null);
   const reviewRef = useRef<Review | null>(null);
   const [chats, setChats] = useState<Conversation[]>([]);
   const chatsRef = useRef<Conversation[]>([]);
@@ -200,7 +206,7 @@ function Shell({ reducedMotion }: { reducedMotion: boolean }) {
   }
   useEffect(() => {
     const listener = BackHandler.addEventListener('hardwareBackPress', () => {
-      if (reviewRef.current || studio) return false;
+      if (reviewRef.current || studio || goalEditor) return false;
       if (menuOpen) {
         setMenuOpen(false);
         return true;
@@ -212,7 +218,7 @@ function Shell({ reducedMotion }: { reducedMotion: boolean }) {
       return false;
     });
     return () => listener.remove();
-  }, [menuOpen, studio]);
+  }, [menuOpen, studio, goalEditor]);
   const chat = chats.find((v) => v.id === active);
   const agent = getAgent(chat ? chat.agentId : newChatAgent, library.agents);
   const skill = skillId ? getSkill(skillId, library.skills) ?? null : null;
@@ -221,6 +227,48 @@ function Shell({ reducedMotion }: { reducedMotion: boolean }) {
   const append = (id: string, msg: StoredMessage) =>
     updateChat(id, (v) => ({ ...v, updatedAt: Date.now(), messages: [...v.messages, msg] }));
 
+  function openPhoneGoal(editor: GoalEditor = { initialGoal: '' }) {
+    if (!ready || reviewRef.current || goalEditor) return;
+    Keyboard.dismiss();
+    setMenuOpen(false);
+    setStudio(null);
+    goalReceipt.current = null;
+    setGoalEditor(editor);
+  }
+  async function runGoal(goal: string, app: DeviceApp, onProgress: (message: string) => void,
+    signal: AbortSignal, shareControls: boolean): Promise<string> {
+    if (!goalEditor || !deviceControl) throw new Error('请使用 Ada 安卓安装包操控手机。');
+    if (signal.aborted) throw new Error('手机任务已停止。');
+    const modelPlanner = !shareControls ? undefined : subscription
+      ? makeGoalModelPlanner({ model: subscription.model, transport: chatGpt.forAccount(subscription.accountId) })
+      : config ? makeGoalModelPlanner({ config }) : undefined;
+    if (shareControls && !modelPlanner) throw new Error('当前没有已连接的模型，请选择本机规划。');
+    const id = goalEditor.fromChat?.id ?? activeRef.current ?? makeId();
+    const row = { id: makeId(), role: 'assistant' as const, text: '手机任务「' + app.label + '」已发起，尚无已核验的结果。' };
+    const newMessages: StoredMessage[] = [];
+    if (goal !== goalEditor.fromChat?.prompt) newMessages.push({ id: makeId(), role: 'user', text: goal });
+    newMessages.push(row);
+    goalReceipt.current = { chatId: id, messageId: row.id };
+    mutate((old) => {
+      const existing = old.find((c) => c.id === id);
+      const next = existing ? { ...existing, updatedAt: Date.now(), messages: [...existing.messages, ...newMessages] }
+        : { id, title: Array.from(goal).slice(0, 34).join(''), agentId: agent.id, updatedAt: Date.now(), messages: newMessages };
+      return [next, ...old.filter((c) => c.id !== id)];
+    });
+    selectChat(id);
+    const result = await runPhoneGoal({ goal, appLabel: app.label, packageName: app.packageName, bridge: deviceControl,
+      modelPlanner, shareControls, signal, onProgress });
+    const trace = result.history.join(' → ');
+    return trace ? result.message + '\n' + trace : result.message;
+  }
+  function recordGoalResult(text: string) {
+    const target = goalReceipt.current;
+    if (!target) return;
+    goalReceipt.current = null;
+    updateChat(target.chatId, (c) => ({ ...c, updatedAt: Date.now(),
+      messages: c.messages.map((m) => m.id === target.messageId ? { ...m, text } : m),
+    }));
+  }
   function openStudio(tab: 'agents' | 'skills') {
     if (!ready || reviewRef.current || (active && requests.current.has(active))) return;
     Keyboard.dismiss();
@@ -291,6 +339,12 @@ function Shell({ reducedMotion }: { reducedMotion: boolean }) {
     mutate((old) => [updated, ...old.filter((v) => v.id !== id)]);
     selectChat(id);
     try {
+      const phoneGoal = !skill && await resolvePhoneGoalRequest(prompt, deviceControl?.getApps.bind(deviceControl));
+      if (ctrl.signal.aborted) return;
+      if (phoneGoal) {
+        openPhoneGoal({ initialGoal: phoneGoal.goal, app: phoneGoal.app, fromChat: { id, prompt } });
+        return;
+      }
       const history = messages.map((m) => ({
         role: m.role,
         content:
@@ -507,6 +561,7 @@ function Shell({ reducedMotion }: { reducedMotion: boolean }) {
                 onCancel={cancel}
                 onSettings={() => go('Settings')}
                 onDevice={browseDevice}
+                onPhoneGoal={() => openPhoneGoal()}
               />
             )}
           </Stack.Screen>
@@ -550,10 +605,10 @@ function Shell({ reducedMotion }: { reducedMotion: boolean }) {
               onPress={newChat}
             />
             <Drawer.Item
-              label="手机操控"
-              accessibilityLabel="手机操控"
+              label="操控手机"
+              accessibilityLabel="操控手机"
               icon={materialIcon('touch-app')}
-              onPress={browseDevice}
+              onPress={() => openPhoneGoal()}
             />
             <Drawer.Item
               label="对话记录"
@@ -574,10 +629,14 @@ function Shell({ reducedMotion }: { reducedMotion: boolean }) {
         </Dialog>
       </Portal>
       <AgentStudio visible={studio !== null} initialTab={studio ?? 'agents'}
+        onPhoneGoal={() => openPhoneGoal()}
         agentId={agent.id} customAgents={library.agents} customSkills={library.skills}
         onSelectAgent={selectAgent} onSelectSkill={selectSkill}
         onSaveCustom={saveCustom} onDeleteCustom={deleteCustom}
         onSaveAgent={saveAgent} onDeleteAgent={deleteAgent} onDismiss={() => setStudio(null)} />
+      {goalEditor && <PhoneGoalDialog initialGoal={goalEditor.initialGoal} suggestedApp={goalEditor.app}
+        modelName={subscription ? 'OpenAI · ' + subscription.model : config ? new URL(config.baseUrl).host + ' · ' + config.model : null}
+        onRun={runGoal} onResult={recordGoalResult} onDismiss={() => setGoalEditor(null)} />}
       {review && (!review.action || review.action.type === 'device') && (
         <DeviceTaskDialog action={review.action} onStarted={(app) => deviceStarted(review, app)}
           onDismiss={() => closeReview(review)} />

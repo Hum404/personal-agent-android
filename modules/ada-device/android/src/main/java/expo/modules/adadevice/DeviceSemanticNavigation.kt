@@ -1,6 +1,8 @@
 package expo.modules.adadevice
 
+import android.content.res.Resources
 import android.graphics.Rect
+import java.util.Locale
 import android.os.Build
 import android.os.Bundle
 import android.text.InputType
@@ -91,6 +93,320 @@ internal class DeviceSemanticNavigation(
         node.performAction(action)
       }
     }
+  }
+
+  /** Inspecting controls in goal mode never reads an editable value or exposes arbitrary app text. */
+  fun goalPage(activity: String, mode: String, target: String): GoalPage {
+    val settings = pkg == DeviceNavigationPolicy.SETTINGS
+    val requested = target.takeIf { mode == "navigate" && !settings && GoalNavigationPolicy.userPage(it) &&
+      !GoalNavigationPolicy.privateScreen(pkg) && !GoalNavigationPolicy.privateScreen(activity) &&
+      entries.none { entry -> eligible(entry.node) && goalHeading(entry) &&
+        (GoalNavigationPolicy.privateScreen(entry.node.text) || GoalNavigationPolicy.privateScreen(entry.node.contentDescription)) } }
+    val items = mutableListOf<GoalControl>()
+    val lists = mutableListOf<GoalControl>()
+    val duplicate = mutableSetOf<String>()
+    for ((index, entry) in entries.withIndex()) {
+      val node = entry.node
+      if (!eligible(node)) continue
+      if (inWebContent(entry)) throw ProtectedScreen()
+      if (node.isEditable) {
+        if (!isSearch(node)) throw ProtectedScreen()
+        items.add(publicControl("Search", index, index, false, false))
+        continue
+      }
+      if (riskyPath(entry)) continue
+      val up = scrollAction(node, NavigationStep("scroll", "up")) != null
+      val down = scrollAction(node, NavigationStep("scroll", "down")) != null
+      if (up || down) {
+        lists.add(publicControl("列表", index, index, false, false, up, down))
+        continue
+      }
+      val heading = goalHeading(entry)
+      val structural = heading || navigationItem(entry)
+      val name = goalLabel(node, settings, requested.takeIf { structural }) ?: continue
+      val custom = goalLabel(node, settings) == null
+      val control = goalClickable(entry, if (custom) requested else null)
+      if (control == null) {
+        if (heading && !node.isClickable) items.add(publicControl(name, index, index, false, false))
+        continue
+      }
+      if (custom && !navigationItem(control)) continue
+      if (settings && !DeviceNavigationPolicy.permittedSettingsLabel(name)) continue
+      val controlIndex = entries.indexOfFirst { it === control }
+      val selected = node.isSelected || control.node.isSelected || control.node.collectionItemInfo?.isSelected == true ||
+        control.node.isCheckable && control.node.isChecked
+      if (items.any { it.clickable && it.label == name && it.controlIndex != controlIndex }) duplicate.add(name)
+      if (items.none { it.clickable && it.controlIndex == controlIndex }) {
+        items.add(publicControl(name, controlIndex, index, true, selected))
+      }
+    }
+    val safe = items.filter { !it.clickable || it.label !in duplicate }.distinctBy { it.label to it.clickable }
+    val controls = if (mode == "navigate") {
+      if (safe.isEmpty()) emptyList() else safe.take(30) + listOfNotNull(lists.singleOrNull())
+    } else {
+      val stopwatch = safe.filter { it.label in stopwatchTabs && it.clickable }
+      val button = if (stopwatch.singleOrNull()?.selected == true) stopwatchButton(mode) else null
+      stopwatch + listOfNotNull(button)
+    }
+    return GoalPage(root.windowId, activity, controls)
+  }
+
+  fun interactivePage(activity: String, task: String, resources: Resources, calculator: Boolean): GoalPage {
+    if (InteractiveGoalPolicy.protectedApp(activity) || pkg == DeviceNavigationPolicy.SETTINGS) throw ProtectedScreen()
+    val visible = entries.filter { eligible(it.node) }
+    if (visible.any { entry ->
+        val n = entry.node
+        val nativeDisplay = calculator && localId(n) in calculatorDisplays
+        n.isEditable && !nativeDisplay || inWebContent(entry) ||
+          goalHeading(entry) && (InteractiveGoalPolicy.protectedText(n.text) || InteractiveGoalPolicy.protectedText(n.contentDescription)) ||
+          n.isEditable && !nativeDisplay && InteractiveGoalPolicy.protectedText(n.contentDescription)
+      }) throw ProtectedScreen()
+
+    if (calculator && visible.count { InteractiveGoalPolicy.calculatorNumberId(localId(it.node)) } >= 5) {
+      val keys = mutableListOf<GoalControl>()
+      val results = mutableListOf<GoalControl>()
+      var formulaValue: GoalControl? = null
+      for ((index, entry) in entries.withIndex()) {
+        val n = entry.node
+        if (!eligible(n)) continue
+        val id = localId(n)
+        if (n.viewIdResourceName?.startsWith("$pkg:id/") != true) continue
+        if (id in calculatorDisplays) {
+          val value = InteractiveGoalPolicy.numericValue(n.text, true)
+          if (value != null) {
+            val item = publicControl(value, index, index, false, false).copy(role = "value")
+            if (id.contains("formula") || id == "display") formulaValue = item else results.add(item)
+          } else if (id.contains("formula") || id == "display") {
+            val expression = n.text?.toString()?.trim().orEmpty()
+            if (expression.length in 1..22 && expression.all { it in "0123456789.+-−×÷*/=,() " } &&
+              !Regex("""\d{10,}""").containsMatchIn(expression)) {
+              results.add(publicControl(expression, index, index, false, false).copy(role = "item"))
+            }
+          }
+        } else {
+          val key = calculatorKey(entry) ?: continue
+          keys.add(publicControl(key, index, index, true, false).copy(role = "button"))
+        }
+      }
+      val ordered = keys.groupBy { it.label }.values.filter { it.size == 1 }.map { it.first() } +
+        results.distinctBy { it.label } + listOfNotNull(formulaValue.takeIf { results.none { r -> r.role == "value" } })
+      return GoalPage(root.windowId, activity, ordered)
+    }
+    val items = mutableListOf<GoalControl>()
+    for ((index, entry) in entries.withIndex()) {
+      val n = entry.node
+      if (!eligible(n) || !interactivePath(entry)) continue
+      val up = scrollAction(n, NavigationStep("scroll", "up")) != null
+      val down = scrollAction(n, NavigationStep("scroll", "down")) != null
+      if (up || down) {
+        items.add(publicControl("列表", index, index, false, false, up, down).copy(role = "scroll"))
+        continue
+      }
+      if (n.isClickable && has(n, Node.ACTION_CLICK)) {
+        val item = ordinaryButton(entry, index, task, resources) ?: continue
+        items.add(item)
+      } else if (!insideClickableRow(entry)) {
+        val id = localId(n)
+        val output = InteractiveGoalPolicy.valueId(id)
+        if (!output && !goalHeading(entry)) continue
+        val label = when {
+          output -> InteractiveGoalPolicy.numericValue(n.text, false) ?: staticCaption(n, task, resources)
+          else -> staticCaption(n, task, resources)
+        } ?: continue
+        items.add(publicControl(label, index, index, false, false).copy(role = if (output) "value" else "heading"))
+      }
+    }
+    val groups = items.groupBy { it.label to it.role }
+    return GoalPage(root.windowId, activity, groups.values.filter { it.size == 1 }.map { it.first() }.take(38))
+  }
+
+  private fun interactivePath(entry: Entry): Boolean {
+    var current: Entry? = entry
+    while (current != null) {
+      val n = current.node
+      if (n.isEditable || n.isPassword || n.rangeInfo != null || inWebContent(current) ||
+        !InteractiveGoalPolicy.safeId(localId(n))) return false
+      current = current.parent
+    }
+    return true
+  }
+
+  private fun staticCaption(n: Node, task: String, resources: Resources): String? {
+    val original = n.text?.toString()?.takeIf { it.isNotBlank() } ?: n.contentDescription?.toString() ?: return null
+    val switch = n.isCheckable && n.className?.toString() == "android.widget.Switch"
+    val raw = if (switch) InteractiveGoalPolicy.switchText(original, n.isChecked,
+      systemString(resources, "capital_on"),
+      systemString(resources, "capital_off")) else original
+    val name = InteractiveGoalPolicy.caption(raw) ?: return null
+    val desc = n.contentDescription?.toString()
+    if (!desc.isNullOrBlank() && !desc.equals(raw, true) && !desc.equals(original, true)) return null
+    if (GoalNavigationPolicy.publicLabel(name, false) != null) return name
+    val wanted = DeviceNavigationPolicy.normalized(name)
+    val goal = DeviceNavigationPolicy.normalized(task)
+    if (wanted.length >= 2 && goal.contains(wanted)) return name // only echo a label already supplied by the user.
+    val viewId = localId(n)
+    val normalized = wanted.lowercase(Locale.ROOT).replace(' ', '_')
+    // Certify app-authored interface copy using a resource *value*, not merely a developer's view id.
+    val keys = listOf(viewId, viewId.removePrefix("btn_").removePrefix("button_").removePrefix("action_"),
+      normalized, "action_$normalized", "label_$normalized").filter { it.matches(resourceKey) }.distinct()
+    return if (keys.any { key ->
+      val rid = resources.getIdentifier(key, "string", pkg)
+      rid != 0 && DeviceNavigationPolicy.normalized(resources.getString(rid)) == wanted
+    }) name else null
+  }
+
+  private fun systemString(resources: Resources, name: String): String? {
+    val id = resources.getIdentifier(name, "string", "android")
+    return if (id == 0) null else resources.getString(id)
+  }
+
+  private fun ordinaryButton(entry: Entry, index: Int, task: String, resources: Resources): GoalControl? {
+    val n = entry.node
+    if (!interactivePath(entry) || !n.isClickable || n.isScrollable || !has(n, Node.ACTION_CLICK)) return null
+    val id = localId(n)
+    val caption = staticCaption(n, task, resources) ?: return null
+    if (!entries.none { other -> other !== entry && isWithin(other, entry) && other.node.isVisibleToUser &&
+      (other.node.isCheckable || other.node.isClickable || other.node.isEditable || !InteractiveGoalPolicy.safeId(localId(other.node)) ||
+        InteractiveGoalPolicy.protectedText(other.node.contentDescription) || InteractiveGoalPolicy.protectedText(other.node.text)) }) return null
+    val tab = navigationItem(entry)
+    val toggle = n.isCheckable && !tab
+    if (toggle && !InteractiveGoalPolicy.presentationToggle(id, caption)) return null
+    val widget = n.className?.toString()?.substringAfterLast('.')
+    if (!tab && !toggle && widget !in buttonClasses) return null
+    return publicControl(caption, index, index, true, tab && (n.isSelected || n.isChecked)).copy(
+      role = if (tab) "tab" else if (toggle) "toggle" else "button", checked = if (toggle) n.isChecked else null)
+  }
+
+  private fun calculatorKey(entry: Entry): String? {
+    val n = entry.node
+    if (!n.isClickable || !n.isEnabled || n.isCheckable || n.isEditable || !has(n, Node.ACTION_CLICK) ||
+      n.viewIdResourceName?.startsWith("$pkg:id/") != true) return null
+    val id = localId(n)
+    val visible = InteractiveGoalPolicy.mathKey(n.text) ?: InteractiveGoalPolicy.mathKey(n.contentDescription) ?: return null
+    val expected = if (InteractiveGoalPolicy.calculatorNumberId(id)) id.last().toString() else calculatorSymbols[id] ?: return null
+    return visible.takeIf { it == expected }
+  }
+
+  fun applyInteractive(operation: GoalOperation, task: String, resources: Resources, calculator: Boolean): Boolean {
+    val item = operation.item ?: return false
+    val entry = entries.getOrNull(item.controlIndex) ?: return false
+    val n = entry.node
+    if (!n.refresh() || !eligible(n) || !stillInWindow() || !interactivePath(entry)) return false
+    if (operation.op == "scroll") {
+      val action = operation.direction?.let { scrollAction(n, NavigationStep("scroll", it)) } ?: return false
+      return stillInWindow() && n.performAction(action)
+    }
+    if (operation.op != "tap") return false
+    val current = if (calculator) calculatorKey(entry)?.let { publicControl(it, item.controlIndex, item.controlIndex, true, false).copy(role = "button") }
+      else ordinaryButton(entry, item.controlIndex, task, resources)
+    return current == item && stillInWindow() && n.performAction(Node.ACTION_CLICK)
+  }
+
+  private fun stopwatchButton(mode: String): GoalControl? {
+    // A validated system DeskClock uses a shared FAB across tabs. Require the actual stopwatch
+    // layout in addition to its selected tab, so a stopwatch label alone cannot authorize a tap.
+    if (entries.none { eligible(it.node) && localId(it.node) in stopwatchLayoutIds &&
+        it.node.viewIdResourceName?.startsWith("$pkg:id/") == true }) return null
+    val buttons = entries.withIndex().mapNotNull { (index, entry) ->
+      val node = entry.node
+      if (node.viewIdResourceName != "$pkg:id/fab" || !eligible(node) || node.isEditable || node.isCheckable ||
+        !node.isClickable || !has(node, Node.ACTION_CLICK) || !node.text.isNullOrBlank() ||
+        node.childCount != 0 || riskyPath(entry)) return@mapNotNull null
+      val label = when (DeviceNavigationPolicy.normalized(node.contentDescription)) {
+        "start", "start stopwatch", "开始", "开始秒表" -> "Start"
+        "pause", "pause stopwatch", "暂停", "暂停秒表" -> "Pause"
+        "resume", "resume stopwatch", "继续", "继续秒表", "恢复" -> "Resume"
+        else -> return@mapNotNull null
+      }
+      publicControl(label, index, index, mode == "startStopwatch" && label in setOf("Start", "Resume") ||
+        mode == "pauseStopwatch" && label == "Pause", false)
+    }
+    return buttons.singleOrNull()
+  }
+
+  private fun goalHeading(entry: Entry): Boolean = !entry.node.isEditable && (localId(entry.node) in titleIds ||
+    isToolbarTitle(entry) || (Build.VERSION.SDK_INT >= 28 && entry.node.isHeading && !insideClickableRow(entry)))
+
+  private fun navigationItem(entry: Entry): Boolean {
+    var current: Entry? = entry
+    while (current != null && entry.depth - current.depth <= 4) {
+      val n = current.node
+      if (n.isEditable || n.isScrollable || n.rangeInfo != null) return false
+      if (DeviceNavigationPolicy.navigationTab(n.className, n.extras.getCharSequence("AccessibilityNodeInfo.roleDescription"))) return true
+      val type = n.className?.toString()?.substringAfterLast('.')
+      if (type in navContainers && current !== entry) return true
+      current = current.parent
+    }
+    return false
+  }
+
+  private fun goalLabel(node: Node, settings: Boolean, requested: String? = null): String? {
+    val text = node.text
+    val description = node.contentDescription
+    val fromText = GoalNavigationPolicy.publicLabel(text, settings) ?: GoalNavigationPolicy.customLabel(text, requested, requested != null)
+    val fromDescription = GoalNavigationPolicy.publicLabel(description, settings) ?: GoalNavigationPolicy.customLabel(description, requested, requested != null)
+    // Conflicting descriptions may identify a commit or a different operation.
+    if (!description.isNullOrBlank() && fromDescription == null ||
+      !text.isNullOrBlank() && fromText == null || fromText != null && fromDescription != null && fromText != fromDescription) return null
+    return fromDescription ?: fromText
+  }
+
+  private fun publicControl(name: String, control: Int, anchor: Int, click: Boolean, selected: Boolean,
+                            up: Boolean = false, down: Boolean = false): GoalControl {
+    val n = entries[control].node
+    return GoalControl(name, click, selected, up, down, control, anchor, n.hashCode(), entries[anchor].node.hashCode(),
+      Rect().also { n.getBoundsInScreen(it) }.flattenToString())
+  }
+
+  private fun riskyPath(entry: Entry): Boolean {
+    var current: Entry? = entry
+    while (current != null) {
+      val n = current.node
+      if (n.isEditable || n.isPassword || n.rangeInfo != null || GoalNavigationPolicy.riskyId(localId(n))) return true
+      current = current.parent
+    }
+    return false
+  }
+
+  private fun goalClickable(label: Entry, requested: String? = null): Entry? {
+    var current: Entry? = label
+    while (current != null && label.depth - current.depth <= 5) {
+      val node = current.node
+      if (!eligible(node) || node.isEditable || node.isScrollable || node.rangeInfo != null) return null
+      if (node.isClickable) {
+        val wrapped = current
+        if (!has(node, Node.ACTION_CLICK) || !safeClick(current)) return null
+        if ((!node.text.isNullOrBlank() || !node.contentDescription.isNullOrBlank()) &&
+          goalLabel(node, pkg == DeviceNavigationPolicy.SETTINGS, requested) != goalLabel(label.node, pkg == DeviceNavigationPolicy.SETTINGS, requested)) return null
+        if (entries.any { other -> other.node.isVisibleToUser && isWithin(other, wrapped) &&
+            (GoalNavigationPolicy.riskyId(localId(other.node)) || other.node.rangeInfo != null ||
+              other !== wrapped && other.node.isClickable) }) return null
+        return current
+      }
+      current = current.parent
+    }
+    return null
+  }
+
+  fun applyGoal(operation: GoalOperation, mode: String, target: String): Boolean {
+    val item = operation.item ?: return false
+    val control = entries.getOrNull(item.controlIndex) ?: return false
+    val label = entries.getOrNull(item.anchorIndex) ?: return false
+    val node = control.node
+    if (!node.refresh() || !eligible(node) || !stillInWindow() || riskyPath(control)) return false
+    if (operation.op == "scroll") {
+      val direction = operation.direction ?: return false
+      val action = scrollAction(node, NavigationStep("scroll", direction)) ?: return false
+      return stillInWindow() && node.performAction(action)
+    }
+    if (mode != "navigate" && operation.op == "tap" && item.label in stopwatchPrimaryLabels) {
+      // The item was just obtained again via the selected tab, layout identity and descriptive state.
+      return stopwatchButton(mode) == item && item.clickable && stillInWindow() && node.performAction(Node.ACTION_CLICK)
+    }
+    val requested = target.takeIf { mode == "navigate" && pkg != DeviceNavigationPolicy.SETTINGS && navigationItem(control) && item.label == target }
+    return operation.op == "tap" && label.node.refresh() && eligible(label.node) &&
+      goalLabel(label.node, pkg == DeviceNavigationPolicy.SETTINGS, requested) == item.label &&
+      goalClickable(label, requested) === control && freshAncestor(label.node, node) && stillInWindow() && node.performAction(Node.ACTION_CLICK)
   }
 
   private fun tapTarget(label: String): Target {
@@ -240,6 +556,16 @@ internal class DeviceSemanticNavigation(
   }
 
   companion object {
+    private val resourceKey = Regex("[a-z][a-z0-9_]{0,66}")
+    private val buttonClasses = setOf("Button", "ImageButton", "MaterialButton", "FloatingActionButton")
+    private val calculatorDisplays = setOf("formula", "result", "result_final", "result_preview", "display", "display_result", "display_formula")
+    private val calculatorSymbols = mapOf("op_add" to "+", "op_sub" to "−", "op_mul" to "×", "op_div" to "÷",
+      "eq" to "=", "op_eq" to "=", "dec_point" to ".", "dec" to ".", "del" to "退格", "clr" to "清除",
+      "clear" to "清除", "op_multiply" to "×", "op_divide" to "÷", "op_subtract" to "−")
+    private val navContainers = setOf("TabLayout", "TabWidget", "BottomNavigationView", "NavigationBarMenuView", "BottomNavigationMenuView", "NavigationRailView")
+    private val stopwatchTabs = setOf("Stopwatch", "秒表")
+    private val stopwatchLayoutIds = setOf("stopwatch_time_text", "stopwatch_time_wrapper", "stopwatch_circle")
+    private val stopwatchPrimaryLabels = setOf("Start", "Pause", "Resume")
     private val toolbarIds = setOf("toolbar", "action_bar", "collapsing_toolbar")
     private val titleIds = setOf("action_bar_title", "toolbar_title", "screen_title", "collapsing_toolbar_title")
     private fun isPasswordType(type: Int): Boolean {

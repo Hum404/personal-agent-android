@@ -10,6 +10,8 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.content.pm.ResolveInfo
 import android.content.res.Resources
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.view.accessibility.AccessibilityManager
 import androidx.lifecycle.Lifecycle
@@ -20,11 +22,15 @@ import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import java.text.Collator
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 private data class LauncherApp(val label: String, val component: ComponentName)
 
 class AdaDeviceModule : Module() {
+  // All session ownership changes run on the main thread, alongside service calls.
+  private var ownedGoal: String? = null
+  @Volatile private var destroyed = false
   private val context: Context
     get() = appContext.reactContext?.applicationContext ?: throw Exceptions.ReactContextLost()
 
@@ -57,10 +63,7 @@ class AdaDeviceModule : Module() {
     }
 
     AsyncFunction("startTask") Coroutine { packageName: String, steps: List<Map<String, String>> ->
-      require(packageName.isNotBlank()) { "请先选择目标应用。" }
-      // Resolve again on confirmation: the list may be old, or the app may have been removed.
-      val app = withContext(Dispatchers.IO) { launcherApps(context, packageName).firstOrNull() }
-        ?: throw IllegalArgumentException("该应用已不可用。请重新选择目标应用。")
+      val app = selectedApp(packageName)
       withContext(Dispatchers.Main.immediate) {
         val activity = foregroundActivity()
         if (steps.isEmpty()) {
@@ -72,19 +75,75 @@ class AdaDeviceModule : Module() {
           AdaDeviceService.start(app.component.packageName, app.label, steps)
         }
         try {
-          val intent = Intent.makeMainActivity(app.component).addFlags(
-            Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
-          )
-          activity.startActivity(intent)
+          launch(activity, app)
         } catch (failure: RuntimeException) {
           if (steps.isNotEmpty()) AdaDeviceService.stop()
-          when (failure) {
-            is ActivityNotFoundException -> throw IllegalStateException("找不到应用的启动页面，请重新选择。")
-            is SecurityException -> throw IllegalStateException("系统不允许打开该应用。")
-            else -> throw failure
-          }
+          throw failure
         }
       }
+    }
+
+    AsyncFunction("startGoalTask") Coroutine { packageName: String, mode: String, target: String ->
+      val app = selectedApp(packageName)
+      withContext(Dispatchers.Main.immediate) {
+        val activity = foregroundActivity()
+        val session = AdaDeviceService.startGoal(app.component.packageName, app.label, mode, target)
+        ownedGoal = session
+        try {
+          launch(activity, app)
+          session
+        } catch (failure: RuntimeException) {
+          AdaDeviceService.stopGoal(session)
+          ownedGoal = null
+          throw failure
+        }
+      }
+    }
+
+    AsyncFunction("observeGoal") Coroutine { sessionId: String ->
+      // RN timers may pause when the selected app is in front. Wait natively for its UI to settle.
+      delay(350)
+      withContext(Dispatchers.Main.immediate) {
+        if (destroyed || ownedGoal != sessionId) {
+          mapOf<String, Any?>("state" to "stopped", "revision" to "", "items" to emptyList<Any>(), "message" to "导航会话已结束。")
+        } else {
+          val result = AdaDeviceService.observeGoal(sessionId)
+          if (result["state"] == "stopped") ownedGoal = null
+          result
+        }
+      }
+    }
+
+    AsyncFunction("applyGoal") Coroutine { sessionId: String, revision: String, decision: Map<String, String> ->
+      withContext(Dispatchers.Main.immediate) {
+        !destroyed && ownedGoal == sessionId && AdaDeviceService.applyGoal(sessionId, revision, decision)
+      }
+    }
+
+    AsyncFunction("finishGoal") Coroutine { sessionId: String, message: String ->
+      withContext(Dispatchers.Main.immediate) {
+        check(!destroyed && ownedGoal == sessionId) { "导航会话已结束。" }
+        AdaDeviceService.finishGoal(sessionId, message)
+        ownedGoal = null
+      }
+    }
+
+    AsyncFunction("stopGoal") Coroutine { sessionId: String ->
+      withContext(Dispatchers.Main.immediate) {
+        if (ownedGoal == sessionId) {
+          AdaDeviceService.stopGoal(sessionId)
+          ownedGoal = null
+        }
+      }
+    }
+
+    OnDestroy {
+      destroyed = true
+      val cleanup = Runnable {
+        ownedGoal?.let { AdaDeviceService.stopGoal(it) }
+        ownedGoal = null
+      }
+      if (Looper.myLooper() == Looper.getMainLooper()) cleanup.run() else Handler(Looper.getMainLooper()).post(cleanup)
     }
 
     AsyncFunction("getTaskStatus") Coroutine { ->
@@ -96,9 +155,28 @@ class AdaDeviceModule : Module() {
     }
   }
 
+  private suspend fun selectedApp(packageName: String): LauncherApp {
+    require(packageName.isNotBlank()) { "请先选择目标应用。" }
+    // Resolve again on confirmation in case the user's app list has changed.
+    return withContext(Dispatchers.IO) { launcherApps(context, packageName).firstOrNull() }
+      ?: throw IllegalArgumentException("该应用已不可用。请重新选择目标应用。")
+  }
+
+  private fun launch(activity: Activity, app: LauncherApp) {
+    try {
+      activity.startActivity(Intent.makeMainActivity(app.component).addFlags(
+        Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
+      ))
+    } catch (_: ActivityNotFoundException) {
+      throw IllegalStateException("找不到应用的启动页面，请重新选择。")
+    } catch (_: SecurityException) {
+      throw IllegalStateException("系统不允许打开该应用。")
+    }
+  }
+
   private fun foregroundActivity(): Activity {
     val activity = appContext.currentActivity
-    check(activity is LifecycleOwner && !activity.isFinishing && !activity.isDestroyed &&
+    check(!destroyed && activity is LifecycleOwner && !activity.isFinishing && !activity.isDestroyed &&
       activity.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
       "请返回 Ada 后再操作。"
     }

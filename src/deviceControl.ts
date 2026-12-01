@@ -1,8 +1,10 @@
 import { requireOptionalNativeModule } from 'expo';
 import { Platform } from 'react-native';
 import type { DeviceAction, DeviceStep } from './engine';
+import type { GoalBridge } from './phoneGoal';
 
 export type { DeviceAction } from './engine';
+export type { GoalBridge } from './phoneGoal';
 export type DeviceApp = { label: string; packageName: string };
 export type DeviceTaskStatus = {
   state: 'idle' | 'waiting' | 'active' | 'completed' | 'stopped';
@@ -13,7 +15,7 @@ export type DeviceTaskStatus = {
   message: string;
 };
 
-type DeviceModule = {
+type DeviceModule = GoalBridge & {
   getApps(): Promise<DeviceApp[]>;
   isAccessibilityEnabled(): Promise<boolean>;
   openAccessibilitySettings(): Promise<void>;
@@ -22,7 +24,7 @@ type DeviceModule = {
   stopTask(): Promise<void>;
 };
 
-// The installed-app list and accessibility status stay on the device.
+// Enumeration and permission checks are local. The goal runner controls per-run model sharing.
 export const deviceControl = Platform.OS === 'android'
   ? requireOptionalNativeModule<DeviceModule>('AdaDevice')
   : null;

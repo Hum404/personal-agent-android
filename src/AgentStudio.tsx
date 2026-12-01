@@ -24,6 +24,7 @@ type Props = {
   onSaveAgent: (value: CustomAgent) => Promise<void>;
   onDeleteAgent: (id: AgentId) => Promise<void>;
   onDismiss: () => void;
+  onPhoneGoal?: () => void;
 };
 
 type Editor = { name: string; instructions: string; existing: boolean; confirmDelete: boolean } & (
@@ -49,7 +50,7 @@ export function AgentStudio(props: Props) {
 }
 
 function StudioPanel({ initialTab, agentId, customAgents, customSkills, onSelectAgent, onSelectSkill,
-  onSaveCustom, onDeleteCustom, onSaveAgent, onDeleteAgent, onDismiss, reduced, backRef, visible }: Props & { reduced: boolean; backRef: React.RefObject<() => void> }) {
+  onSaveCustom, onDeleteCustom, onSaveAgent, onDeleteAgent, onDismiss, onPhoneGoal, reduced, backRef, visible }: Props & { reduced: boolean; backRef: React.RefObject<() => void> }) {
   const { width, fontScale } = useWindowDimensions();
   const [tab, setTab] = useState<Tab>(initialTab);
   const [editor, setEditor] = useState<Editor | null>(null);
@@ -62,7 +63,7 @@ function StudioPanel({ initialTab, agentId, customAgents, customSkills, onSelect
   const compact = width < 360 || fontScale > 1.2;
   const personal = getSkills(customSkills).filter(skill => !builtinIds.has(skill.id));
   const personalAgents = getAgents(customAgents).filter(agent => agent.id.startsWith('custom-agent-'));
-  const label = editor?.kind === 'agent' ? ' Agent' : '技能';
+  const label = editor?.kind === 'agent' ? '角色' : '技能';
 
   useLayoutEffect(() => {
     mounted.current = true;
@@ -185,13 +186,13 @@ function StudioPanel({ initialTab, agentId, customAgents, customSkills, onSelect
           </View>
         </TouchableRipple>
         {editable && <IconButton icon={materialIcon('edit')} iconColor={c.muted} size={19} style={s.editIcon}
-          accessibilityLabel={'编辑 Agent ' + agent.name} onPress={() => openEditor('agent', agent.id)} />}
+          accessibilityLabel={'编辑角色 ' + agent.name} onPress={() => openEditor('agent', agent.id)} />}
       </View>
     );
   }
 
   const heading = editor ? (editor.confirmDelete ? '删除' : editor.existing ? '编辑' : '新建') + label + (editor.confirmDelete ? '？' : '') : 'Agent 与技能';
-  const fieldLabel = editor?.kind === 'agent' ? 'Agent ' : '技能';
+  const fieldLabel = editor?.kind === 'agent' ? '角色' : '技能';
   return (
     <>
         <View style={s.header}>
@@ -216,7 +217,7 @@ function StudioPanel({ initialTab, agentId, customAgents, customSkills, onSelect
                     label={fieldLabel + '指令'} accessibilityLabel={fieldLabel + '指令'} multiline
                     maxLength={1200} editable={!busy} value={editor.instructions} onChangeText={v => changeField('instructions', v)}
                     placeholder={editor.kind === 'agent' ? '例如：作为我的写作教练，先问清读者是谁，再给修改建议。' : '例如：把我提供的笔记整理成三条要点。'} style={[s.input, s.instructions]} />
-                  <Text style={s.hint}>{editor.kind === 'agent' ? '选用此 Agent 后，已连接的模型会按照这些指令回复。' : '使用此技能时，指令和你填写的内容会一起发送给已连接的模型。'}</Text>
+                  <Text style={s.hint}>{editor.kind === 'agent' ? '选用此角色后，已连接的模型会按照这些指令回复。' : '使用此技能时，指令和你填写的内容会一起发送给已连接的模型。'}</Text>
                   {editor.existing && <Button compact icon={materialIcon('delete-outline')} textColor="#B3261E"
                     accessibilityLabel={'删除' + label} style={s.left} disabled={busy}
                     onPress={() => { Keyboard.dismiss(); setError(''); setEditor({ ...editor, confirmDelete: true }); }}>{'删除' + label}</Button>}
@@ -224,11 +225,25 @@ function StudioPanel({ initialTab, agentId, customAgents, customSkills, onSelect
               )
             ) : tab === 'agents' ? (
               <>
-                {AGENTS.map(agent => agentRow(agent, false))}
+                {onPhoneGoal && (
+                  <TouchableRipple accessibilityRole="button" accessibilityLabel="手机 Agent"
+                    accessibilityHint="选择应用并设置目标" rippleColor="#C4D9F8" style={s.phoneEntry}
+                    onPress={() => completeSelection(onPhoneGoal)}>
+                    <View style={s.rowInner}>
+                      <MaterialIcons name="touch-app" color="#17579F" size={24} accessible={false} />
+                      <View style={s.details}>
+                        <Text style={s.phoneName}>手机 Agent</Text>
+                        <Text style={s.summary}>在选定的应用里，根据你的目标逐步操作。</Text>
+                      </View>
+                      <MaterialIcons name="arrow-forward" color="#17579F" size={20} accessible={false} />
+                    </View>
+                  </TouchableRipple>
+                )}
                 <View style={s.sectionHeader}>
-                  <Text accessibilityRole="header" style={s.sectionTitle}>个人 Agent</Text>
-                  <Button compact icon={materialIcon('add')} accessibilityLabel="新建 Agent" onPress={() => openEditor('agent')}>新建 Agent</Button>
+                  <Text accessibilityRole="header" style={s.sectionTitle}>对话角色</Text>
+                  <Button compact icon={materialIcon('add')} accessibilityLabel="新建角色" onPress={() => openEditor('agent')}>新建角色</Button>
                 </View>
+                {AGENTS.map(agent => agentRow(agent, false))}
                 {personalAgents.map(agent => agentRow(agent, true))}
               </>
             ) : (
@@ -275,6 +290,8 @@ const s = StyleSheet.create({
   disc: { height: 36, width: 36, borderRadius: 18, justifyContent: 'center', alignItems: 'center' },
   name: { color: c.ink, fontWeight: '500', fontSize: 15, lineHeight: 21 },
   summary: { color: c.body, fontSize: 13, lineHeight: 19, marginTop: 2 },
+  phoneEntry: { backgroundColor: '#DCEAFE', paddingHorizontal: 15, paddingVertical: 14, borderRadius: 18, marginBottom: 5 },
+  phoneName: { color: '#13365C', fontSize: 17, lineHeight: 24, fontWeight: '600' },
   sectionHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 4 },
   sectionTitle: { color: c.body, fontSize: 14, fontWeight: '600' },
   builtins: { marginTop: 12, paddingBottom: 3 },
