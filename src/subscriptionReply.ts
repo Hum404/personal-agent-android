@@ -108,5 +108,5 @@ export async function planSubscriptionReply(
     signal?.removeEventListener('abort', cancel);
   }
   if (signal?.aborted) throw new Error('请求已取消。');
-  return decodeReply(raw);
+  return decodeReply(raw, latest.content);
 }

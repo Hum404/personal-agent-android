@@ -34,6 +34,7 @@ const phoneTools: Record<AgentAction['type'], ToolStyle> = {
   maps: { label: '地图', glyph: 'place', color: '#B3261E', container: '#FCE4E1' },
   search: { label: '浏览器', glyph: 'search', color: '#825900', container: '#FFF0C7' },
   dial: { label: '拨号盘', glyph: 'phone', color: '#146C2E', container: '#D9F2DF' },
+  device: { label: '手机操控', glyph: 'touch-app', color: c.blue, container: '#DAE9FF' },
 };
 
 const shortcuts: { type: AgentAction['type']; glyph: Glyph; label: string; prompt: string }[] = [
@@ -55,6 +56,7 @@ type Props = {
   onConfirm: (message: StoredMessage) => void;
   onCancel: (message: StoredMessage) => void;
   onSettings: () => void;
+  onDevice: () => void;
 };
 
 function ActionCard({
@@ -73,6 +75,8 @@ function ActionCard({
   const tool = phoneTools[action.type];
   const info = describeAction(action);
   const glyph = action.type === 'settings' && action.screen === 'wifi' ? 'wifi' : tool.glyph;
+  const confirmLabel = action.type === 'device' ? '查看并确认' : '确认打开';
+  const openedLabel = action.type === 'device' && action.steps.length ? '任务已启动' : '已打开';
   return (
     <View style={s.actionCard}>
       <View style={[s.row, { gap: 10 }]}>
@@ -96,10 +100,10 @@ function ActionCard({
             mode="contained"
             loading={busy}
             disabled={busy}
-            accessibilityLabel="确认打开"
+            accessibilityLabel={confirmLabel}
             onPress={() => onConfirm(message)}
           >
-            确认打开
+            {confirmLabel}
           </Button>
         </View>
       ) : (
@@ -109,7 +113,7 @@ function ActionCard({
             size={17}
             color={c.muted}
           />
-          <Text style={s.status}>{message.actionStatus === 'done' ? '已打开' : '已取消'}</Text>
+          <Text style={s.status}>{message.actionStatus === 'done' ? openedLabel : '已取消'}</Text>
         </View>
       )}
     </View>
@@ -223,6 +227,19 @@ export default function Workbench(p: Props) {
             今天想从哪里开始？
           </Text>
           <View style={[s.suggestions, { marginTop: compact ? 17 : 23 }]}>
+            <TouchableRipple
+              accessibilityRole="button"
+              accessibilityLabel="手机操控"
+              disabled={!p.ready}
+              onPress={p.onDevice}
+              rippleColor="#CCE0FD"
+              style={[s.pill, { backgroundColor: c.lightBlue }]}
+            >
+              <View style={[s.row, { gap: 8 }]}>
+                <MaterialIcons name="touch-app" color={c.blue} size={19} />
+                <Text style={s.pillText}>手机操控</Text>
+              </View>
+            </TouchableRipple>
             {shortcuts.map((tool) => (
               <TouchableRipple
                 key={tool.type}
@@ -231,7 +248,7 @@ export default function Workbench(p: Props) {
                 disabled={!canSend}
                 onPress={() => send(tool.prompt)}
                 rippleColor="#DFE8FA"
-                style={[s.pill, tool.type === 'settings' && { backgroundColor: '#DCE9FD' }]}
+                style={s.pill}
               >
                 <View style={[s.row, { gap: 8 }]}>
                   <MaterialIcons name={tool.glyph} color={phoneTools[tool.type].color} size={19} />
@@ -330,6 +347,15 @@ export default function Workbench(p: Props) {
           <Dialog.Title>选择手机操作</Dialog.Title>
           <Dialog.ScrollArea style={s.dialogScroll}>
             <ScrollView keyboardShouldPersistTaps="handled">
+              <Drawer.Item
+                label="手机操控"
+                accessibilityLabel="手机操控"
+                icon={materialIcon('touch-app')}
+                onPress={() => {
+                  setToolsVisible(false);
+                  p.onDevice();
+                }}
+              />
               {shortcuts.map((tool) => (
                 <Drawer.Item
                   key={tool.type}

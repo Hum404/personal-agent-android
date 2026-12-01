@@ -20,6 +20,8 @@ import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
 
 import Workbench from './src/Workbench';
+import DeviceTaskDialog from './src/DeviceTaskDialog';
+import type { DeviceAction, DeviceApp } from './src/deviceControl';
 import { SettingsScreen, HistoryScreen } from './src/SecondaryScreens';
 import { colors, materialIcon, navigationTheme, paperTheme } from './src/theme';
 import { executeAction } from './src/actions';
@@ -89,6 +91,9 @@ function Header({
 
 function Shell() {
   const [menuOpen, setMenuOpen] = useState(false);
+  const [deviceReview, setDeviceReview] = useState<
+    null | 'browse' | { action: DeviceAction; chatId: string; messageId: string }
+  >(null);
   const [chats, setChats] = useState<Conversation[]>([]);
   const chatsRef = useRef<Conversation[]>([]);
   const [preferences, setPreferences] = useState<ModelPreferences>(localPreferences);
@@ -155,6 +160,7 @@ function Shell() {
   }
   useEffect(() => {
     const listener = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (deviceReview) return false;
       if (menuOpen) {
         setMenuOpen(false);
         return true;
@@ -166,7 +172,7 @@ function Shell() {
       return false;
     });
     return () => listener.remove();
-  }, [menuOpen]);
+  }, [menuOpen, deviceReview]);
   const chat = chats.find((v) => v.id === active);
   const updateChat = (id: string, fn: (v: Conversation) => Conversation) =>
     mutate((old) => old.map((v) => (v.id === id ? fn(v) : v)));
@@ -202,7 +208,11 @@ function Shell() {
         role: m.role,
         content:
           (config || subscription) && m.action
-            ? m.text + '\n手机操作记录 ' + JSON.stringify({ action: m.action, status: m.actionStatus })
+            ? m.text + '\n手机操作记录 ' + JSON.stringify({
+                action: m.action,
+                status: m.action.type === 'device' && m.action.steps.length && m.actionStatus === 'done'
+                  ? 'started' : m.actionStatus,
+              })
             : m.text,
       }));
       let result;
@@ -255,6 +265,34 @@ function Shell() {
     if (activeRef.current === id) selectChat(null);
     mutate((old) => old.filter((v) => v.id !== id));
   }
+  function browseDevice() {
+    Keyboard.dismiss();
+    setMenuOpen(false);
+    setDeviceReview('browse');
+  }
+  function closeDeviceReview() {
+    if (deviceReview && deviceReview !== 'browse') locked.current.delete(deviceReview.messageId);
+    setDeviceReview(null);
+  }
+  function deviceStarted(app: DeviceApp) {
+    if (deviceReview && deviceReview !== 'browse') {
+      const { action, chatId, messageId } = deviceReview;
+      const text = action.steps.length
+        ? '已启动「' + app.label + '」的任务，请在应用内逐步确认。'
+        : '已打开「' + app.label + '」。';
+      updateChat(chatId, (v) => ({
+        ...v,
+        updatedAt: Date.now(),
+        messages: [
+          ...v.messages.map((m) => m.id === messageId ? { ...m, actionStatus: 'done' as const } : m),
+          { role: 'assistant', id: makeId(), text },
+        ],
+      }));
+    } else {
+      setError('已打开「' + app.label + '」。');
+    }
+    closeDeviceReview();
+  }
   async function confirm(msg: StoredMessage) {
     if (
       !chat ||
@@ -266,6 +304,11 @@ function Shell() {
       return;
     const id = chat.id;
     locked.current.add(msg.id);
+    if (msg.action.type === 'device') {
+      Keyboard.dismiss();
+      setDeviceReview({ action: msg.action, chatId: id, messageId: msg.id });
+      return;
+    }
     rerender((v) => v + 1);
     try {
       const result = await executeAction(msg.action);
@@ -343,6 +386,7 @@ function Shell() {
                 onConfirm={confirm}
                 onCancel={cancel}
                 onSettings={() => go('Settings')}
+                onDevice={browseDevice}
               />
             )}
           </Stack.Screen>
@@ -386,6 +430,12 @@ function Shell() {
               onPress={newChat}
             />
             <Drawer.Item
+              label="手机操控"
+              accessibilityLabel="手机操控"
+              icon={materialIcon('touch-app')}
+              onPress={browseDevice}
+            />
+            <Drawer.Item
               label="对话记录"
               accessibilityLabel="对话记录"
               icon={materialIcon('history')}
@@ -403,6 +453,13 @@ function Shell() {
           </Dialog.Actions>
         </Dialog>
       </Portal>
+      {deviceReview && (
+        <DeviceTaskDialog
+          action={deviceReview === 'browse' ? null : deviceReview.action}
+          onStarted={deviceStarted}
+          onDismiss={closeDeviceReview}
+        />
+      )}
       <Snackbar
         visible={!!error}
         onDismiss={() => setError('')}

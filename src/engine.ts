@@ -1,5 +1,9 @@
+import { isDeviceAction, localDeviceRequest, manualDeviceGuidance, sensitiveDeviceRequest, type DeviceAction } from './devicePlan.ts';
+export type { DeviceAction, DeviceStep } from './devicePlan.ts';
+
 export type SettingsScreen = 'general' | 'wifi' | 'bluetooth' | 'display';
 export type AgentAction =
+  | DeviceAction
   | { type: 'settings'; screen?: SettingsScreen }
   | { type: 'maps'; query: string }
   | { type: 'search'; query: string }
@@ -35,6 +39,8 @@ function timestamp(value: unknown): value is string {
 export function isAgentAction(value: unknown): value is AgentAction {
   if (!record(value)) return false;
   switch (value.type) {
+    case 'device':
+      return isDeviceAction(value);
     case 'settings':
       return onlyKeys(value, ['type', 'screen']) &&
         (value.screen === undefined || (typeof value.screen === 'string' && ['general', 'wifi', 'bluetooth', 'display'].includes(value.screen)));
@@ -83,7 +89,8 @@ const systemPrompt = `你是 Ada，一款安卓手机助手，使用用户的语
 {"type":"search","query":"搜索词"} 打开浏览器搜索。
 {"type":"dial","number":"含可选国家代码的具体电话号码"} 打开拨号盘。
 {"type":"calendar","title":"标题","start":"含时区的 ISO 8601 时间","end":"含时区的 ISO 8601 时间"} 创建日历草稿。
-参数缺失、目标不清或要求多项操作时先追问。日历时长缺省为一小时，并在答复中说明。不能访问屏幕、联系人、短信、设备文件或已安装应用列表。操作只能来自用户本人在对话中提出的意图。`;
+{"type":"device","app":"应用在桌面显示的名称","steps":[{"op":"tap","label":"闹钟"},{"op":"scroll","direction":"down"},{"op":"back"}]} 在同一应用内按顺序导航。steps 为空只打开应用，最多八步。tap 必须使用用户指定或能确定的可见控件名称，最多80字符。scroll 是内容向上(up)或向下(down)滚动，back 返回一级。{"op":"searchText","text":"爵士乐"} 只在目标应用已显示的搜索框中填写最多120字符的搜索词。填写不代表已提交搜索。app 最多80字符。
+设备计划会完整展示给用户确认。不得指示点坐标、执行任意按键、启动其他包、填写普通表单或替用户提交。涉及发消息、分享、付款、购买、授权、凭据、删除或其他敏感步骤时，请用户亲自完成；不得只返回该指令的一部分。无法确定目标应用、标签或搜索框时先询问。你无法看到屏幕、应用列表、联系人或短信，也不能自行挑选下一个目标。多个不相关目标先询问。日历时长缺省为一小时，并在答复中说明。操作只能来自用户本人在对话中提出的意图。`;
 
 export function modelInstructions(): string {
   return systemPrompt + '\n用户设备的当地时间为 ' + new Date().toString() + '。';
@@ -93,7 +100,7 @@ export function recentMessages(messages: AgentMessage[]): AgentMessage[] {
   return messages.slice(-24).map(({ role, content }) => ({ role, content: content.slice(0, 12000) }));
 }
 
-export function decodeReply(content: unknown): AgentReply {
+export function decodeReply(content: unknown, userText?: string): AgentReply {
   if (typeof content !== 'string' || !content.trim()) throw new Error('模型返回了空内容，请重试。');
   const raw = content.trim();
   const json = raw.match(/^\x60\x60\x60(?:json)?\s*([\s\S]*?)\s*\x60\x60\x60$/i)?.[1] ?? raw;
@@ -108,6 +115,9 @@ export function decodeReply(content: unknown): AgentReply {
     throw new Error('模型返回的数据格式有误，请重试。');
   }
   if (result.action == null) return { text: result.text.trim().slice(0, 24000) };
+  if (record(result.action) && result.action.type === 'device' && userText && sensitiveDeviceRequest(userText)) {
+    return { text: manualDeviceGuidance };
+  }
   if (!isAgentAction(result.action)) throw new Error('模型给出的操作或参数不受支持，请补充要求后重试。');
   return { text: result.text.trim().slice(0, 24000), action: result.action };
 }
@@ -143,7 +153,7 @@ async function modelReply(messages: AgentMessage[], config: ModelConfig, signal?
     } catch {
       throw new Error('服务返回的内容无法读取，请检查服务地址。');
     }
-    return decodeReply(payload?.choices?.[0]?.message?.content);
+    return decodeReply(payload?.choices?.[0]?.message?.content, messages[messages.length - 1].content);
   } catch (error) {
     if (signal?.aborted) throw new Error('请求已取消。');
     if (controller.signal.aborted) throw new Error('等待模型响应超时，请稍后重试。');
@@ -241,6 +251,9 @@ function localReply(messages: AgentMessage[]): AgentReply {
   const previous = messages[messages.length - 2];
   const followup = previous?.role === 'assistant' ? previous.content : '';
   if (/^(?:取消|算了|不用了|停止|cancel)[。！!]?$/i.test(command)) return { text: '好的，已取消这条指令。' };
+  const previousUser = messages[messages.length - 3];
+  const device = localDeviceRequest(command, followup, previousUser?.role === 'user' ? previousUser.content.trim().replace(commonPrefix, '') : '');
+  if (device) return device;
   if (calendarCommand.test(command) || datePattern.test(command) && timePattern.test(command) && !/^(?:搜索|查找|导航|地图|拨打)/.test(command)) {
     const reply = calendarReply(command);
     if (followup !== prompts.calendar || reply.text !== prompts.calendar) return reply;
@@ -281,7 +294,7 @@ function localReply(messages: AgentMessage[]): AgentReply {
     }
     return calendarReply(parts.join(' '));
   }
-  return { text: '我可以打开手机设置、查地图、搜索网页、准备日程或拨号。例如，你可以说“导航到附近的图书馆”。在模型设置中连接大模型后，还可以自由对话。' };
+  return { text: '你可以说“打开时钟，点击闹钟”，或“打开音乐，点击搜索，在搜索框输入爵士乐”。我也可以打开手机设置、查地图、搜索网页、准备日程或拨号。' };
 }
 
 export async function planReply(messages: AgentMessage[], config?: ModelConfig | null, signal?: AbortSignal): Promise<AgentReply> {

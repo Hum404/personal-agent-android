@@ -2,6 +2,7 @@ import { createEventInCalendarAsync } from 'expo-calendar';
 import { startActivityAsync } from 'expo-intent-launcher';
 import { Linking, Platform } from 'react-native';
 import { isAgentAction, type AgentAction } from './engine';
+import { describeDeviceStep } from './deviceControl';
 
 const settingsScreens = {
   general: { title: '系统设置', intent: 'android.settings.SETTINGS' },
@@ -37,6 +38,13 @@ export function describeAction(action: AgentAction): { title: string; detail: st
       return { title: '新建日历草稿', detail: action.title + '\n' + localDateTime(action.start) + ' 至 ' + localDateTime(action.end) };
     case 'dial':
       return { title: '打开拨号盘', detail: action.number };
+    case 'device':
+      return {
+        title: '打开「' + action.app + '」',
+        detail: action.steps.length
+          ? action.steps.map((step, index) => (index + 1) + '. ' + describeDeviceStep(step)).join('\n')
+          : '选择并确认设备上的应用后打开。',
+      };
   }
 }
 
@@ -57,6 +65,9 @@ export async function executeAction(action: AgentAction): Promise<ActionResult> 
   }
 
   try {
+    if (action.type === 'device') {
+      return { status: 'unavailable', message: '请先在手机操控中选择并确认应用。' };
+    }
     if (action.type === 'search') {
       const url = 'https://www.bing.com/search?q=' + encodeURIComponent(action.query);
       if (Platform.OS === 'web') return openBrowserTab(url);

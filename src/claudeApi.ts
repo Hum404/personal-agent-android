@@ -132,6 +132,6 @@ export async function planClaudeReply(
     const text = result.content.flatMap(part =>
       isObject(part) && part.type === 'text' && typeof part.text === 'string' ? [part.text] : [],
     ).join('');
-    return decodeReply(text);
+    return decodeReply(text, messages[messages.length - 1].content);
   });
 }

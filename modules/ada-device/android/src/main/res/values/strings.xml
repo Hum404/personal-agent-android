@@ -1,0 +1,4 @@
+<resources>
+  <string name="ada_device_service_name">Ada 应用内导航</string>
+  <string name="ada_device_service_description">在你选择的应用内，Ada 显示待确认的导航步骤。你可以逐步点击、滚动、返回，或在明确的搜索框填写查询。页面信息仅在本机用于识别操作目标。可随时停止任务或关闭此服务。</string>
+</resources>
