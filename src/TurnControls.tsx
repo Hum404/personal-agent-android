@@ -21,8 +21,8 @@ export function TurnControls({ task, decide, settings, resume }: Props) {
       {pending.kind === 'choose' && pending.candidates.slice(0,showAll ? undefined : 6).map(app => <Button mode="outlined" key={app.packageName}
         accessibilityLabel={app.label + ' ' + app.packageName} onPress={() => decide({kind:'choose',app:app.packageName})}>{pending.candidates.filter(a => a.label === app.label).length > 1 ? app.label + ' · ' + app.packageName : app.label}</Button>)}
       {pending.kind === 'choose' && pending.candidates.length > 6 && !showAll && <Button compact onPress={() => setShowAll(true)}>更多应用</Button>}
-      {pending.kind === 'permission' && <><Button compact mode="contained-tonal" onPress={settings}>打开无障碍设置</Button>
-        <Button compact onPress={() => decide({kind:'refresh'})}>我已开启</Button></>}
+      {pending.kind === 'permission' && <><Button compact mode="contained-tonal" onPress={settings}>{pending.backend === 'adb' ? '打开手机操控设置' : '打开无障碍设置'}</Button>
+        <Button compact onPress={() => decide({kind:'refresh'})}>{pending.backend === 'adb' ? '重新检查' : '我已开启'}</Button></>}
       {pending.kind === 'approval' && pending.offerResumeVisible && <Button compact mode="contained"
         onPress={() => decide({kind:'approveVisible'})}>从上次页面继续</Button>}
       {pending.kind === 'approval' && <Button compact mode={pending.offerResumeVisible ? 'outlined' : 'contained'} onPress={() => decide({kind:'approve'})}>{pending.offerResumeVisible ? '重新打开应用' : '允许这次操作'}</Button>}

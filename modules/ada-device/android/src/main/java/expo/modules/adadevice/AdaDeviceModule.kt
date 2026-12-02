@@ -66,6 +66,7 @@ class AdaDeviceModule : Module() {
       val app = selectedApp(packageName)
       withContext(Dispatchers.Main.immediate) {
         val activity = foregroundActivity()
+        check(!AdaAdbModule.busy) { "手机上已有 ADB 操作正在进行。" }
         if (steps.isEmpty()) {
           val state = AdaDeviceService.status()["state"]
           check(state != "waiting" && state != "active") { "已有操作正在进行，请先停止当前操作。" }
@@ -151,6 +152,7 @@ class AdaDeviceModule : Module() {
     val app = selectedApp(packageName)
     return withContext(Dispatchers.Main.immediate) {
       val activity = foregroundActivity()
+      check(!AdaAdbModule.busy) { "手机上已有 ADB 操作正在进行。" }
       val session = AdaDeviceService.startGoal(app.component.packageName, app.label, mode, target, resumeVisible)
       ownedGoal = session
       try {

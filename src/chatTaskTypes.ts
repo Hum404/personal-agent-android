@@ -116,6 +116,7 @@ function restorePending(value: unknown): ChatTask['pending'] {
   const app = restoreAppRef(value.app);
   if (!app || !(value.modelName === null || shortText(value.modelName, 512))) return;
   return { kind, goal, message, app, modelName:value.modelName,
+    ...(value.backend === 'adb' ? {backend:'adb' as const} : {}),
     ...(kind === 'approval' && value.offerResumeVisible === true ? {offerResumeVisible:true} : {}) };
 }
 

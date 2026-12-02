@@ -544,9 +544,11 @@ class AdaDeviceService : AccessibilityService() {
         } else if (goal.mode == "interactive") {
           screen.applyInteractive(operation, goal.target, checkNotNull(current.interactiveResources), current.calculator)
         } else screen.applyGoal(operation, goal.mode, goal.target)
+        if (acted) goal.recordInteractiveTap(page, operation)
         current.hint = if (!acted) "页面已变化，正在重新查看。" else when (operation.op) {
           "tap" -> "已点击「${operation.item?.label}」，正在核对页面。"
           "scroll" -> "已滚动列表，正在核对页面。"
+          "setText" -> "已填写「${operation.item?.label}」，正在核对输入结果。"
           else -> "已返回，正在核对页面。"
         }
         record("active", current, current.hint)

@@ -2,7 +2,6 @@ package expo.modules.adadevice
 
 import android.content.res.Resources
 import android.graphics.Rect
-import java.util.Locale
 import android.os.Build
 import android.os.Bundle
 import android.text.InputType
@@ -213,10 +212,11 @@ internal class DeviceSemanticNavigation(
   fun interactivePage(activity: String, task: String, resources: Resources, calculator: Boolean): GoalPage {
     if (InteractiveGoalPolicy.protectedApp(activity) || pkg == DeviceNavigationPolicy.SETTINGS) throw ProtectedScreen()
     val visible = entries.filter { eligible(it.node) }
+    val input = InteractiveGoalPolicy.literalInput(task)
     if (visible.any { entry ->
         val n = entry.node
         val nativeDisplay = calculator && localId(n) in calculatorDisplays
-        n.isEditable && !nativeDisplay || inWebContent(entry) ||
+        (n.isEditable && !nativeDisplay && publicFieldLabel(entry) == null) || inWebContent(entry) ||
           goalHeading(entry) && (InteractiveGoalPolicy.protectedText(n.text) || InteractiveGoalPolicy.protectedText(n.contentDescription)) ||
           n.isEditable && !nativeDisplay && InteractiveGoalPolicy.protectedText(n.contentDescription)
       }) throw ProtectedScreen()
@@ -254,7 +254,16 @@ internal class DeviceSemanticNavigation(
     val items = mutableListOf<GoalControl>()
     for ((index, entry) in entries.withIndex()) {
       val n = entry.node
-      if (!eligible(n) || !interactivePath(entry)) continue
+      if (!eligible(n)) continue
+      if (n.isEditable) {
+        val label = publicFieldLabel(entry)
+        if (input != null && label != null && input.matchesField(label)) {
+          val equal = !(Build.VERSION.SDK_INT >= 26 && n.isShowingHintText) && n.text?.toString() == input.text
+          items.add(publicControl(input.field, index, index, false, equal).copy(role = "input"))
+        }
+        continue
+      }
+      if (!interactivePath(entry)) continue
       val up = scrollAction(n, NavigationStep("scroll", "up")) != null
       val down = scrollAction(n, NavigationStep("scroll", "down")) != null
       if (up || down) {
@@ -267,16 +276,42 @@ internal class DeviceSemanticNavigation(
       } else if (!insideClickableRow(entry)) {
         val id = localId(n)
         val output = InteractiveGoalPolicy.valueId(id)
-        if (!output && !goalHeading(entry)) continue
+        val literalReadback = input != null && n.className?.toString()?.endsWith("TextView") == true &&
+          n.text?.toString() == input.text && !n.isCheckable
+        if (!output && !literalReadback && !goalHeading(entry)) continue
         val label = when {
+          literalReadback -> input?.text
           output -> InteractiveGoalPolicy.numericValue(n.text, false) ?: staticCaption(n, task, resources)
           else -> staticCaption(n, task, resources)
         } ?: continue
-        items.add(publicControl(label, index, index, false, false).copy(role = if (output) "value" else "heading"))
+        items.add(publicControl(label, index, index, false, false).copy(role = if (output || literalReadback) "value" else "heading"))
       }
     }
     val groups = items.groupBy { it.label to it.role }
     return GoalPage(root.windowId, activity, groups.values.filter { it.size == 1 }.map { it.first() }.take(38))
+  }
+
+  // Hints, explicit accessibility labels and labelFor describe the field. Current
+  // editable content is never used as the field name or returned to the planner.
+  private fun publicFieldLabel(entry: Entry): String? {
+    val n = entry.node
+    if (!n.isEditable || n.isPassword || n.isCheckable || n.rangeInfo != null ||
+      !has(n, Node.ACTION_SET_TEXT) || inWebContent(entry) || !InteractiveGoalPolicy.safeInputId(localId(n)) ||
+      entry.parent?.let { !interactivePath(it) } == true) return null
+    val kind = n.inputType and InputType.TYPE_MASK_CLASS
+    val variation = n.inputType and InputType.TYPE_MASK_VARIATION
+    if (kind !in setOf(InputType.TYPE_NULL, InputType.TYPE_CLASS_TEXT) ||
+      variation !in setOf(InputType.TYPE_TEXT_VARIATION_NORMAL, InputType.TYPE_TEXT_VARIATION_FILTER)) return null
+    val hint = if (Build.VERSION.SDK_INT >= 26) n.hintText?.toString()?.trim() else null
+    val description = n.contentDescription?.toString()?.trim()
+    val related = n.labeledBy?.let { label ->
+      try { if (eligible(label) && !label.isEditable) label.text?.toString()?.trim() else null }
+      finally { label.recycle() }
+    }
+    val labels = listOfNotNull(hint, description, related).filter { it.isNotBlank() }
+    val primary = labels.firstOrNull() ?: return null
+    if (labels.any { !InteractiveGoalPolicy.safeInputLabel(it) || !InteractiveGoalPolicy.sameInputLabel(primary,it) }) return null
+    return primary
   }
 
   private fun interactivePath(entry: Entry): Boolean {
@@ -303,15 +338,7 @@ internal class DeviceSemanticNavigation(
     val wanted = DeviceNavigationPolicy.normalized(name)
     val goal = DeviceNavigationPolicy.normalized(task)
     if (wanted.length >= 2 && goal.contains(wanted)) return name // only echo a label already supplied by the user.
-    val viewId = localId(n)
-    val normalized = wanted.lowercase(Locale.ROOT).replace(' ', '_')
-    // Certify app-authored interface copy using a resource *value*, not merely a developer's view id.
-    val keys = listOf(viewId, viewId.removePrefix("btn_").removePrefix("button_").removePrefix("action_"),
-      normalized, "action_$normalized", "label_$normalized").filter { it.matches(resourceKey) }.distinct()
-    return if (keys.any { key ->
-      val rid = resources.getIdentifier(key, "string", pkg)
-      rid != 0 && DeviceNavigationPolicy.normalized(resources.getString(rid)) == wanted
-    }) name else null
+    return if (AppControlLabels.isResourceCaption(resources, pkg, localId(n), name)) name else null
   }
 
   private fun systemString(resources: Resources, name: String): String? {
@@ -323,16 +350,32 @@ internal class DeviceSemanticNavigation(
     val n = entry.node
     if (!interactivePath(entry) || !n.isClickable || n.isScrollable || !has(n, Node.ACTION_CLICK)) return null
     val id = localId(n)
-    val caption = staticCaption(n, task, resources) ?: return null
     if (!entries.none { other -> other !== entry && isWithin(other, entry) && other.node.isVisibleToUser &&
       (other.node.isCheckable || other.node.isClickable || other.node.isEditable || !InteractiveGoalPolicy.safeId(localId(other.node)) ||
         InteractiveGoalPolicy.protectedText(other.node.contentDescription) || InteractiveGoalPolicy.protectedText(other.node.text)) }) return null
     val tab = navigationItem(entry)
     val toggle = n.isCheckable && !tab
-    if (toggle && !InteractiveGoalPolicy.presentationToggle(id, caption)) return null
     val widget = n.className?.toString()?.substringAfterLast('.')
-    if (!tab && !toggle && widget !in buttonClasses) return null
-    return publicControl(caption, index, index, true, tab && (n.isSelected || n.isChecked)).copy(
+    val wrapper = widget in wrapperClasses && !toggle
+    if (!tab && !toggle && widget !in buttonClasses && !wrapper) return null
+    // Layout-only rows often own ACTION_CLICK while a child TextView owns the label.
+    // Certify the one visible caption and retain its identity in the page revision.
+    var anchor = index
+    val children = if (wrapper) entries.withIndex().filter { (_,child) -> child !== entry &&
+      child.depth - entry.depth <= 5 && isWithin(child,entry) && eligible(child.node) &&
+      (!child.node.text.isNullOrBlank() || !child.node.contentDescription.isNullOrBlank()) } else emptyList()
+    val direct = staticCaption(n,task,resources)
+    val caption = if (direct != null) {
+      if (children.any { staticCaption(it.value.node,task,resources) != direct }) return null
+      direct
+    } else {
+      if (!wrapper || !n.text.isNullOrBlank() || !n.contentDescription.isNullOrBlank()) return null
+      val child = children.singleOrNull() ?: return null
+      anchor = child.index
+      staticCaption(child.value.node,task,resources) ?: return null
+    }
+    if (toggle && !InteractiveGoalPolicy.presentationToggle(id, caption)) return null
+    return publicControl(caption, index, anchor, true, tab && (n.isSelected || n.isChecked)).copy(
       role = if (tab) "tab" else if (toggle) "toggle" else "button", checked = if (toggle) n.isChecked else null)
   }
 
@@ -350,7 +393,15 @@ internal class DeviceSemanticNavigation(
     val item = operation.item ?: return false
     val entry = entries.getOrNull(item.controlIndex) ?: return false
     val n = entry.node
-    if (!n.refresh() || !eligible(n) || !stillInWindow() || !interactivePath(entry)) return false
+    if (!n.refresh() || !eligible(n) || !stillInWindow()) return false
+    if (operation.op == "setText") {
+      val input = InteractiveGoalPolicy.literalInput(task) ?: return false
+      val label = publicFieldLabel(entry) ?: return false
+      if (item.role != "input" || item.selected || !input.matchesField(label) || input.field != item.label) return false
+      val args = Bundle().apply { putCharSequence(Node.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, input.text) }
+      return stillInWindow() && n.performAction(Node.ACTION_SET_TEXT, args)
+    }
+    if (!interactivePath(entry)) return false
     if (operation.op == "scroll") {
       val action = operation.direction?.let { scrollAction(n, NavigationStep("scroll", it)) } ?: return false
       return stillInWindow() && n.performAction(action)
@@ -616,7 +667,7 @@ internal class DeviceSemanticNavigation(
   }
 
   companion object {
-    private val resourceKey = Regex("[a-z][a-z0-9_]{0,66}")
+    private val wrapperClasses = setOf("View","TextView","FrameLayout","LinearLayout","RelativeLayout","ConstraintLayout")
     private val buttonClasses = setOf("Button", "ImageButton", "MaterialButton", "FloatingActionButton")
     private val calculatorDisplays = setOf("formula", "result", "result_final", "result_preview", "display", "display_result", "display_formula")
     private val calculatorSymbols = mapOf("op_add" to "+", "op_sub" to "−", "op_mul" to "×", "op_div" to "÷",

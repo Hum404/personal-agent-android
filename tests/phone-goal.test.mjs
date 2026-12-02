@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { makeGoalModelPlanner, runPhoneGoal } from '../src/phoneGoal.ts';
+import { adbGoalBridge } from '../src/phoneBackend.ts';
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const item = (id, label, extra) => ({ id, label, clickable:true, scrollable:false, selected:false, ...extra });
@@ -141,6 +142,15 @@ test('foreground and accessibility interruptions retain their trusted reasons ac
   for (const [message,expected] of [
     ['已离开目标应用或打开其他窗口，导航已停止。',/前台窗口已经切换/],
     ['辅助功能服务已断开。',/无障碍服务已断开/],
+    ['ADB 授权已撤销。',/ADB 授权已撤销/],
+    ['ADB 读取界面控件超时，请稍后重试。',/读取界面控件超时/],
+    ['ADB 读取前台窗口超时，请稍后重试。',/读取前台窗口超时/],
+    ['ADB 发送操作超时，未能核实执行结果。',/发送操作超时，未能核实执行结果/],
+    ['Android 界面工具退出，状态码为 137。',/Android 界面工具意外退出/],
+    ['Android 界面工具退出，状态码为 provider-private。',/安卓已结束这次导航/],
+    ['目标应用已离开前台，请返回原应用后继续。',/目标应用已离开前台/],
+    ['目标应用上方还有其他窗口，请收起后继续。',/目标应用上方还有其他窗口/],
+    ['已返回 Ada，此次 ADB 操作已停止。',/已返回 Ada/],
   ]) {
     const f=fixture(); let reads=0;
     f.bridge.observeGoal=async()=>{await tick();return reads++ ? {...stopped,message} : initial;};
@@ -156,6 +166,66 @@ test('foreground and accessibility interruptions retain their trusted reasons ac
   h.bridge.startGoalTask=async()=>{throw new Error('provider-private:password');};
   const failed = await h.run();
   assert.match(failed.message,/没有建立目标应用的导航会话/); assert.doesNotMatch(failed.message,/private|password/);
+});
+
+test('ADB waits for launch, then offers only supported operations and never dispatches an unavailable back', async () => {
+  let reads = 0, predictions = 0, stops = 0;
+  const waiting = {state:'waiting', revision:'', items:[], message:'private standby text'};
+  const adb = {
+    startAdbGoalTask:async()=>'session',
+    observeAdbGoal:async()=>{ await tick(); return ++reads < 3 ? waiting : initial; },
+    applyAdbGoal:()=>assert.fail('unsupported command was dispatched'),
+    finishAdbGoal:()=>assert.fail('unfinished goal was marked done'),
+    stopAdbGoal:async()=>{stops++;},
+  };
+  const modelPlanner = makeGoalModelPlanner({model:'test',transport:{
+    reply:async(_model,instructions,messages)=>{
+      predictions++;
+      const data=JSON.parse(messages[0].content);
+      assert.deepEqual(data.availableActions,['tap','scroll']);
+      assert.match(instructions,/availableActions/);
+      return '{"kind":"act","command":{"op":"back"}}';
+    },
+    cancel:async()=>{},
+  }});
+  const result = await fixture().run({bridge:adbGoalBridge(adb),shareControls:true,modelPlanner});
+  assert.equal(result.status,'unverified');
+  assert.match(result.message,/不支持返回上一页/);
+  assert.doesNotMatch(result.message,/private/);
+  assert.equal(result.steps,0);
+  assert.equal(predictions,1);
+  assert.equal(stops,1);
+});
+
+test('ADB reads again only after planning and stops on lost focus, revoked access or a stop request',async()=>{
+  for (const reason of [
+    '目标应用已离开前台，请返回原应用后继续。','ADB 授权已撤销。','已返回 Ada，此次 ADB 操作已停止。',
+  ]) {
+    let reads=0, planned=false;
+    const adb={
+      startAdbGoalTask:async()=>'session',
+      observeAdbGoal:async()=>{
+        if (++reads===1) return initial;
+        assert.equal(planned,true,'ADB started a hierarchy read before the proposal was ready');
+        return {...stopped,message:reason};
+      },
+      applyAdbGoal:()=>assert.fail('interrupted ADB action dispatched'),
+      finishAdbGoal:()=>assert.fail('interrupted ADB goal marked complete'), stopAdbGoal:async()=>{},
+    };
+    const outcome=await fixture().run({bridge:adbGoalBridge(adb),shareControls:true,modelPlanner:async()=>{
+      await tick(); planned=true; return tap('sw');
+    }});
+    assert.equal(outcome.status,'stopped'); assert.ok(outcome.message.includes(reason));
+    assert.equal(reads,2); assert.equal(outcome.steps,0);
+  }
+  const cancel=new AbortController();
+  const never=new Promise(()=>{});
+  const f=fixture(); f.bridge.pollDuringPlanning=false;
+  const outcome=await f.run({signal:cancel.signal,shareControls:true,modelPlanner:async()=>{
+    setImmediate(()=>cancel.abort()); return never;
+  }});
+  assert.equal(outcome.status,'stopped');
+  assert.deepEqual(f.calls.map(([name])=>name),['start','observe','stop']);
 });
 
 test('caps per-session actions, returns safely if the native target never settles', async () => {

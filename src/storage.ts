@@ -1,3 +1,4 @@
+import type { PhoneBackend } from './phoneBackend';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as SecureStore from 'expo-secure-store';
 import { Platform } from 'react-native';
@@ -99,4 +100,12 @@ export function saveModelPreferences(next: ModelPreferences): Promise<void> {
     else if (!checked.api && !checked.subscription) await SecureStore.deleteItemAsync(modelKey);
     else await SecureStore.setItemAsync(modelKey, JSON.stringify({ version: 2, ...checked }));
   });
+}
+
+const phoneBackendKey = 'ada.phone-backend.v1';
+export async function loadPhoneBackend(): Promise<PhoneBackend> {
+  return await AsyncStorage.getItem(phoneBackendKey) === 'adb' ? 'adb' : 'accessibility';
+}
+export function savePhoneBackend(backend: PhoneBackend) {
+  return AsyncStorage.setItem(phoneBackendKey, backend);
 }

@@ -1,4 +1,4 @@
 <resources>
   <string name="ada_device_service_name">Ada 应用内导航</string>
-  <string name="ada_device_service_description">在你选择的前台应用中，Ada 可逐步向你确认操作，或在你启动目标导航后点击导航控件、滚动和返回。目标导航仅提供已识别的导航标签与选中状态；选择在线模型时，这些信息可发送给该模型。可随时点浮层中的停止。</string>
+  <string name="ada_device_service_description">确认聊天中的任务后，Ada 可以在你选定的前台应用中点按控件、滚动、返回和填写你指定的文字。使用在线模型时，本次目标、相关控件的标识、短标签、类型、状态、可见读数和操作记录会发送给该模型。点目标页面上的「停止」即可结束操作。</string>
 </resources>

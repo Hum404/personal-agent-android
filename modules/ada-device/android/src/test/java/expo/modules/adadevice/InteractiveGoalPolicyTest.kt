@@ -6,6 +6,25 @@ import org.junit.Test
 class InteractiveGoalPolicyTest {
   private val p = InteractiveGoalPolicy
 
+  @Test fun editingUsesOnlyOneNamedFieldAndTheUsersOriginalLiteral() {
+    for (goal in listOf("在画板应用里，在标题栏填入「周末画展」，再切换到预览","把标题改成“周末画展”",
+      "in the sketch app, type \"周末画展\" into the title field and open Preview",
+      "fill the title with 『周末画展』")) {
+      val input = p.literalInput(goal)
+      assertNotNull(goal, input)
+      assertEquals("周末画展",input!!.text)
+      assertTrue(input.matchesField(if (goal.contains("title")) "Title" else "请输入标题"))
+      assertFalse(input.matchesField("副标题"))
+    }
+    for (goal in listOf("在标题填入现有文本", "标题里输入「一」再输入「二」", "在标题填入「」",
+      "在手机号填入「文字」", "在用户名输入「Alan」", "把标题改成「a@example.com」", "在标题填入「123456」",
+      "这句话提到标题「周末画展」", "type \"title\" without a field", "在标题填入「甲」，并发送")) {
+      assertNull(goal, p.literalInput(goal))
+    }
+    assertFalse(p.safeInputId("user_name"))
+    assertFalse(p.safeInputLabel("手机号"))
+  }
+
   @Test fun ordinaryControlsRemainUnscriptedButSensitiveActionsAndTasksAreRejected() {
     for (label in listOf("Blossom", "Petal counter", "Ocean Theme", "聚光主题", "书架", "青瓷配色")) assertEquals(label, p.caption(label))
     for (label in listOf("账户", "立即支付", "安全验证码", "Upload", "Confirm", "Grant access", "Joe@example.com",

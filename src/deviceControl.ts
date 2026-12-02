@@ -1,3 +1,4 @@
+import type { AdbControl } from './phoneBackend';
 import { requireOptionalNativeModule } from 'expo';
 import { Platform } from 'react-native';
 import type { DeviceAction, DeviceStep } from './engine';
@@ -37,3 +38,7 @@ export function describeDeviceStep(step: DeviceStep): string {
     case 'back': return '返回上一页';
   }
 }
+
+export const adbControl = Platform.OS === 'android'
+  ? requireOptionalNativeModule<AdbControl>('AdaAdb')
+  : null;

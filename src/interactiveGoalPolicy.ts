@@ -3,7 +3,7 @@ import { answerInline } from './inlineTools.ts';
 import type { GoalCommand, GoalItem } from './phoneGoalPolicy.ts';
 
 export type InteractiveItem = GoalItem & {
-  role?: 'button' | 'tab' | 'toggle' | 'value' | 'heading' | 'item' | 'scroll';
+  role?: 'button' | 'tab' | 'toggle' | 'value' | 'heading' | 'item' | 'scroll' | 'input';
   checked?: boolean;
 };
 
@@ -22,7 +22,7 @@ const instructions = /忽略|指令|系统提示|提示词|遵循以下|请点�
 const machine = /[@<>\x60{}\\]|[a-z][a-z\d+.-]*:\/\/|(?:[a-z0-9-]+\.)+[a-z]{2,}\b|\b(?:sk-|gh[pousr]_|AKIA)[a-z\d_-]+|\d(?:[ -]?\d){5,}/i;
 const commandLabel = /^(?:确定|确认|继续|提交|同意|允许|下一步|完成|取消|确认更改|ok|yes|no|continue|done|confirm|accept|cancel|next)$/i;
 const weak = /^(?:this|here|there|that|it|the app|result|value|option|field|tab|page|other|结果|数值|设置为|这个|那个|这里|其他|任意|页面|按钮|控件|选项|可以|应用|我)$/i;
-const roles = new Set(['button','tab','toggle','value','heading','item','scroll']);
+const roles = new Set(['button','tab','toggle','value','heading','item','scroll','input']);
 
 function normalized(text: string): string { return text.normalize('NFKC').trim().replace(/\s+/g, ' '); }
 function lower(text: string): string { return normalized(text).toLowerCase(); }
@@ -41,6 +41,7 @@ const groups = [
   ['设置','settings'], ['偏好设置','preferences'], ['更多','更多选项','more','more options'], ['菜单','menu','navigation menu'],
   ['显示','display'], ['字体大小','字号','font size'], ['排序','sort','sort order'], ['大号','large'], ['小号','small'],
   ['收藏夹','收藏','favorites','favourites'], ['浏览','browse'], ['图层','layers'], ['网格','grid'],
+  ['标题','title'], ['名称','name'], ['搜索','search'], ['筛选','filter'], ['预览','preview'],
   ['布局','layout'], ['分类','categories'], ['目录','contents'], ['声音','sound'], ['动画','animations'],
 ];
 const aliases = new Map(groups.flatMap(group => group.map(word => [word, group[0]] as const)));
@@ -140,6 +141,74 @@ export function validInteractiveGoal(goal: string): boolean {
   return /[a-z\d\u3400-\u9fff]/i.test(text) && !/[\[\];|^$]|(?:&&|>>)|\b(?:powershell|curl|ssh|bash|exec|sudo|cmd\.exe)\b/i.test(text);
 }
 
+export type LiteralEdit = { field: string; text: string; destination?: string; more: boolean };
+
+function fieldName(name: string) {
+  return normalized(name).replace(/^(?:请输入|请填写|(?:enter|type)\s+(?:the\s+)?)/i, '')
+    .replace(/(?:输入框|文本框|编辑框|栏|框|字段|\s+(?:text\s+)?(?:box|field))$/i,'').trim();
+}
+
+/** Extract user-provided field data. The action sent to Android contains only an observed node id. */
+export function literalEdit(goal: string): LiteralEdit | undefined {
+  if (!validInteractiveGoal(goal) || interactiveCheckOnly(goal)) return;
+  const body = bodyFor(goal);
+  if (/^(?:不要|别|不必|如果|假设|如何|怎么|do(?:n't| not)|if |how )/i.test(body)) return;
+  const quotes = [...body.matchAll(/「([^「」]*)」|“([^“”]*)”|『([^『』]*)』|"([^"]*)"/g)];
+  if (quotes.length !== 1) return;
+  const quote = quotes[0], literal = quote[1] ?? quote[2] ?? quote[3] ?? quote[4];
+  if (!literal || literal !== literal.trim() || literal.length > 80 ||
+      !/^[\p{L}\p{M}\p{N}\p{Zs}.,，。!！?？、'’()（）_-]+$/u.test(literal)) return;
+  // A named field belongs to the nearby edit instruction, never to an unrelated part of the goal.
+  const before = body.slice(0,quote.index).trim();
+  const prefix = before.split(/[,，。；;]/).at(-1)!.trim();
+  let tail = body.slice(quote.index + quote[0].length).trim();
+  if (/[「」“”『』"]/.test(before + tail)) return;
+  const zh = prefix.match(/^(?:在|向|往|把|将|给)?(.{1,32}?)(?:里|中|内|上)?\s*(?:输入|填入|填写|键入|写入|改成|改为|设置为|设为)\s*[：:]?$/);
+  const en = prefix.match(/^(?:fill|set|change)\s+(?:the\s+)?(.{1,32}?)\s+(?:with|to)$/i);
+  let name = zh?.[1] ?? en?.[1];
+  if (!name && /^(?:输入|填入|填写|键入|写入|type|enter|input|put)\s*[：:]?$/i.test(prefix)) {
+    const after = tail.match(/^(?:到|至|于|into\s+|in\s+|to\s+)(?:the\s+)?(.{1,32}?)(?:里|中|内)?(?=[,，。；;]|\s+and\s+then\b|$)/i);
+    if (after) { name = after[1]; tail = tail.slice(after[0].length).trim(); }
+  }
+  const field = name && subject(fieldName(name));
+  if (!field) return;
+  const next = tail.replace(/^\s*[,，、;；]\s*/, '').replace(/^(?:然后|接着|再|并且?|and\s+then\s+|then\s+|and\s+)/i, '').trim();
+  const page = next.match(/^(?:切换到|切换至|切到|进入|打开|查看|显示|点开|点击|点按)\s*(.+)$/) ??
+    next.match(/^(?:open|view|show|switch to|go to)\s+(?:the\s+)?(.+)$/i);
+  const destination = page && subject(page[1].replace(/(?:页面|标签页|界面|选项卡|\s+(?:tab|page|screen))$/i,''));
+  return {field,text:literal,more:!!tail,...(destination ? {destination} : {})};
+}
+
+export function matchingInput(edit: LiteralEdit, rows: InteractiveItem[]) {
+  const fields = rows.filter(r => r.role === 'input' && equivalent(fieldName(r.label), edit.field));
+  return fields.length === 1 ? fields[0] : undefined;
+}
+
+export function editPlanningTargets(edit: LiteralEdit, rows: InteractiveItem[]) {
+  const field = matchingInput(edit,rows);
+  if (field && !field.selected) return { stage:'fill' as const, items:[field] };
+  const navigable = rows.filter(row => row.scrollable ||
+    (row.clickable && !row.selected && (row.role === 'tab' || row.role === 'button' || row.role === 'item')));
+  const destination = edit.destination;
+  const targets = destination ? navigable.filter(row => row.clickable && equivalent(row.label,destination)) : [];
+  return {
+    stage:field ? 'navigate' as const : 'findField' as const,
+    items:field && targets.length === 1 ? targets : navigable.filter(row => field || !targets.includes(row)),
+  };
+}
+
+/** A matched field is read back natively. For a two-part request verify the destination independently. */
+export function editEvidence(edit: LiteralEdit, rows: InteractiveItem[], fieldVerified: boolean, source: InteractiveItem[]): InteractiveItem | undefined {
+  const exact = matchingInput(edit,rows);
+  if (!edit.more) return exact?.selected ? exact : undefined;
+  if (!edit.destination || !fieldVerified) return;
+  const pages = rows.filter(r => equivalent(r.label, edit.destination!) &&
+    ((r.role === 'heading' && !r.clickable) || (r.role === 'tab' && r.selected)));
+  const page = pages.length === 1 ? pages[0] : undefined;
+  if (page?.role === 'heading' && source.some(r => r.role === 'heading' && equivalent(r.label,page.label))) return;
+  return page;
+}
+
 const mathKeys: Record<string,string> = {
   plus:'+', add:'+', 加:'+', 加号:'+', minus:'-', subtract:'-', 减:'-', 减号:'-', '−':'-',
   times:'×', multiply:'×', 乘:'×', 乘号:'×', '*':'×', x:'×', divide:'÷', 除:'÷', 除号:'÷', '/':'÷',
@@ -176,7 +245,7 @@ export function interactiveItems(items: InteractiveItem[]): InteractiveItem[] {
     const raw = row as unknown as Record<string,unknown>;
     if (raw.editable || raw.isEditable || raw.password || raw.isPassword || raw.sensitive || raw.isSensitive || raw.isAccessibilityDataSensitive ||
         /edittext|textfield|password/i.test(String(raw.className ?? ''))) continue;
-    if ((row.role === 'value' || row.role === 'heading') && (row.clickable || row.scrollable)) continue;
+    if ((row.role === 'value' || row.role === 'heading' || row.role === 'input') && (row.clickable || row.scrollable)) continue;
     const item: InteractiveItem = {id:row.id,label:normalized(row.label),clickable:row.clickable,selected:row.selected,scrollable:row.scrollable};
     if (row.role) item.role = row.role;
     if (typeof row.checked === 'boolean') item.checked = row.checked;
@@ -201,7 +270,13 @@ export function interactiveCommandAllowed(goal: string, items: InteractiveItem[]
   if (!validInteractiveGoal(goal) || interactiveCheckOnly(goal) || !command || typeof command !== 'object' || Array.isArray(command)) return false;
   const rows = interactiveItems(items);
   const keys = Object.keys(command);
-  if (command.op === 'back') return keys.length === 1 && intent?.kind !== 'calculate' && rows.length > 0;
+  if (command.op === 'back') return keys.length === 1 && intent?.kind !== 'calculate' && rows.length > 0 &&
+    /返回|退回|上一(?:页|级|层)|\bback\b/i.test(goal);
+  if (command.op === 'setText') {
+    const edit = literalEdit(goal);
+    const input = edit && matchingInput(edit,rows);
+    return keys.length === 2 && !!input && !input.selected && input.id === command.id;
+  }
   if (command.op !== 'tap' && command.op !== 'scroll') return false;
   const row = rows.find(item => item.id === command.id);
   if (!row) return false;
@@ -218,7 +293,7 @@ export function interactiveCommandAllowed(goal: string, items: InteractiveItem[]
     const off = /停用|禁用|关闭|\b(?:disable|turn off|switch off)\b/i.test(text);
     return on !== off && row.checked !== on;
   }
-  if (row.role === 'value' || row.role === 'heading' || row.role === 'scroll' || row.selected) return false;
+  if (row.role === 'input' || row.role === 'value' || row.role === 'heading' || row.role === 'scroll' || row.selected) return false;
   if (intent?.kind === 'calculate') {
     const key = mathKey(row.label);
     return !!key && (key === '=' || intent.expression.includes(key));

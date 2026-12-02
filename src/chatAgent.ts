@@ -8,6 +8,7 @@ import { answerInline } from './inlineTools.ts';
 import { inlineClock } from './inlineClock.ts';
 import { browsePhoneRequest, phoneGoalRequest, rulesOutPhoneExecution } from './phoneGoalIntent.ts';
 import { resolveChatPhoneFollowup } from './chatPhone.ts';
+import { literalEdit } from './interactiveGoalPolicy.ts';
 import { asksToContinue } from './chatContinuation.ts';
 import { sensitiveDeviceRequest } from './devicePlan.ts';
 import type { SkillContext } from './agentSkills.ts';
@@ -349,9 +350,11 @@ export async function runChatAgent(opts: ChatAgentOptions): Promise<ChatAgentRep
       const mentions = call.app.length > 0 && prompt.toLowerCase().includes(call.app.toLowerCase()) &&
         !/为什么|如何|怎么做|怎么用|教我|解释|\b(?:explain|how do|how can|what is)\b/i.test(prompt);
       if (!known && !mentions) return failed('请在聊天里说明要操作哪个应用、希望它完成什么。');
-      // The delegated goal shown for approval comes from this user, never solely
-      // from the model. A verbatim sub-goal is useful for a compound request.
-      const goal = !retry && prompt.includes(call.goal) ? call.goal : known?.goal || prompt;
+      // Keep the value, field and destination together if the planner named
+      // only one part of an edit. A separate chat tool can still use a sub-goal.
+      const edit = known?.app && literalEdit(prompt);
+      const completeEdit = edit && (!edit.more || edit.destination);
+      const goal = completeEdit ? prompt : !retry && prompt.includes(call.goal) ? call.goal : known?.goal || prompt;
       const app = known?.app || call.app;
       if (sensitiveDeviceRequest(prompt) || sensitiveDeviceRequest(goal))
         return failed('请求涉及登录授权、付款、发送或其他需本人确认的操作。Ada 没有在应用中执行这一步。');

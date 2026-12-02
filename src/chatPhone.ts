@@ -1,3 +1,5 @@
+import { literalEdit } from './interactiveGoalPolicy.ts';
+import { adbGoalBridge, type AdbControl, type PhoneBackend } from './phoneBackend.ts';
 import type { DeviceApp, DeviceTaskStatus } from './deviceControl';
 import { describePhoneGoal, runPhoneGoal, type GoalBridge, type GoalPlanner, type GoalResult } from './phoneGoal.ts';
 import { explicitLauncherName, matchPhoneApps, phoneGoalRequest } from './phoneGoalIntent.ts';
@@ -11,13 +13,14 @@ export type ChatPhoneDevice = GoalBridge & {
   startTask(packageName: string, steps: []): Promise<void>;
 };
 
-type AppReview = { goal: string; app: DeviceApp; modelName: string | null; message: string };
+type AppReview = { backend?: PhoneBackend; goal: string; app: DeviceApp; modelName: string | null; message: string };
 export type ChatPhoneApproval = AppReview & { kind: 'approval'; offerResumeVisible?: true };
 export type ChatPhonePermission = AppReview & { kind: 'permission' };
 export type ChatPhoneChoice = { kind: 'choose'; goal: string; candidates: DeviceApp[]; message: string };
 export type ChatPhonePreparation = ChatPhoneApproval | ChatPhonePermission | ChatPhoneChoice | { kind: 'blocked'; message: string };
 
-type PreparationOptions = {
+type Transport = { backend?: PhoneBackend; adb?: AdbControl | null };
+type PreparationOptions = Transport & {
   goal: string;
   app?: string;
   previousApp?: DeviceApp | null;
@@ -104,29 +107,48 @@ export async function prepareChatPhone(options: PreparationOptions): Promise<Cha
     const remote = target?.mode === 'interactive';
     const modelName = remote ? options.modelName?.trim() || null : null;
     if (remote && !modelName) return blocked('这个操作需要模型查看应用控件。在模型设置里连接模型后，可以回到这里继续。');
-    const [status, enabled] = await Promise.all([device.getTaskStatus(), launchOnly || device.isAccessibilityEnabled()]);
+    const useAdb = !launchOnly && options.backend === 'adb';
+    const status = await device.getTaskStatus();
+    if (status.state === 'active' || status.state === 'waiting')
+      return blocked('手机上已有任务在运行。结束当前任务后可以继续。');
+    if (useAdb) {
+      const changeMethod = (message: string): ChatPhonePermission => ({
+        kind:'permission', backend:'adb', app, goal, modelName, message,
+      });
+      if (!options.adb) return changeMethod('当前安装包无法连接 Shizuku。可在操控设置中切换到无障碍。');
+      if (target?.mode !== 'interactive' && target?.mode !== 'navigate')
+        return changeMethod('这个目标使用无障碍读取专用页面。在操控设置中选择「无障碍」，再继续原任务。');
+      if (target.mode === 'interactive' && literalEdit(goal))
+        return changeMethod('在可见字段中输入原文需要无障碍。请在操控设置中选择「无障碍」，再继续这项任务。');
+      const state = await options.adb.getAdbStatus();
+      if (state.state !== 'ready') return changeMethod(state.message || '请在操控设置中检查 Shizuku 连接。');
+      if (state.busy) return blocked('已有一项 ADB 操作正在进行。请先结束当前任务。');
+    } else if (!launchOnly && !await device.isAccessibilityEnabled()) {
+      return {
+        kind: 'permission', goal, app, modelName,
+        message: '要在「' + app.label + '」完成「' + goal + '」，请在安卓无障碍设置中开启「Ada 应用内导航」，然后回到这段对话。',
+      };
+    }
     if (signal?.aborted) return blocked('手机任务已停止。');
-    if (status.state === 'active' || status.state === 'waiting') return blocked('手机上已有任务在运行。结束当前任务后可以继续。');
-    if (!enabled) return {
-      kind: 'permission', goal, app, modelName,
-      message: '要在「' + app.label + '」完成「' + goal + '」，请在安卓无障碍设置中开启「Ada 应用内导航」，然后回到这段对话。',
-    };
-    const action = launchOnly ? 'Ada 会打开「' + app.label + '」。' : 'Ada 将在前台操作「' + app.label + '」。';
+    const action = launchOnly ? 'Ada 会打开「' + app.label + '」。' : useAdb
+      ? 'Ada 将通过 ADB（Shizuku）操作前台的「'+app.label+'」。返回 Ada 可停止。'
+      : 'Ada 将通过无障碍操作前台的「' + app.label + '」。';
     const sharing = modelName ? '确认后，本次目标、相关控件的标识、类型、短标签、状态、可见读数和最近几步操作会发送给 ' + modelName + '。' :
       launchOnly ? '' : '控件在本机处理。';
     const localBrowse = target?.mode === 'videoSearch' || target?.mode === 'menuCompare';
     const receipt = !options.modelName ? '结果会写回这段对话。' : localBrowse ?
       '结果会写回对话，之后使用 ' + options.modelName + ' 时可能作为上下文发送。' :
       '结果会写回这段对话，并返回当前对话模型 ' + options.modelName + '。';
-    return { kind: 'approval', goal, app, modelName, message: action + (launchOnly ? '' : '本次目标为「' + goal + '」。') + sharing + receipt };
+    return { kind: 'approval', goal, app, modelName, ...(useAdb ? {backend:'adb' as const} : {}), message: action + (launchOnly ? '' : '本次目标为「' + goal + '」。') + sharing + receipt };
   } catch {
-    return blocked(signal?.aborted ? '手机任务已停止。' : '暂时读不到手机上的应用或服务状态，请稍后重试。');
+    const message = options.backend === 'adb' ? '未能连接 ADB 服务。请检查 Shizuku 的运行状态和 Ada 的授权后重试。' : '暂时读不到手机上的应用或服务状态，请稍后重试。';
+    return blocked(signal?.aborted ? '手机任务已停止。' : message);
   }
 }
 
 const consumed = new WeakSet<ChatPhoneApproval>();
 
-type RunOptions = {
+type RunOptions = Transport & {
   approval: ChatPhoneApproval;
   device: ChatPhoneDevice | null;
   modelName?: string | null;
@@ -145,13 +167,17 @@ export async function runApprovedChatPhone(options: RunOptions): Promise<GoalRes
   if (!approval || approval.kind !== 'approval' || consumed.has(approval) || signal?.aborted)
     return result('stopped', '这一次手机操作已结束。');
   consumed.add(approval);
-  const fresh = await prepareChatPhone({ goal: approval.goal, app: approval.app.packageName, device, modelName: options.modelName, signal });
+  const requested = options.backend ?? 'accessibility';
+  if (approval.backend === 'adb' && requested !== 'adb')
+    return result('unverified','手机操控方式已改变，请重新确认。');
+  const fresh = await prepareChatPhone({ backend:requested, adb:options.adb, goal: approval.goal, app: approval.app.packageName, device, modelName: options.modelName, signal });
   if (signal?.aborted) return result('stopped', '手机任务已停止。');
   if (fresh.kind !== 'approval' || !device) return result('unverified', fresh.message);
-  if (fresh.app.packageName !== approval.app.packageName || fresh.app.label !== approval.app.label ||
+  if (fresh.backend !== approval.backend || fresh.app.packageName !== approval.app.packageName || fresh.app.label !== approval.app.label ||
       fresh.modelName !== approval.modelName || fresh.message !== approval.message || (!!fresh.modelName && !options.modelPlanner))
     return result('unverified', '应用或模型信息已改变，请重新确认本次操作。');
   if (options.resumeVisible) {
+    if (fresh.backend === 'adb') return result('unverified','从上次页面继续需要使用无障碍。');
     const plan = describePhoneGoal(fresh.goal, fresh.app.label, fresh.app.packageName);
     if ('error' in plan || (plan.mode !== 'videoSearch' && plan.mode !== 'menuCompare'))
       return result('unverified', '从当前页面继续仅适用于已确认的搜索视频或菜单浏览任务。');
@@ -166,10 +192,17 @@ export async function runApprovedChatPhone(options: RunOptions): Promise<GoalRes
       return result('unverified', '安卓未能打开「' + fresh.app.label + '」。');
     }
   }
-  return runPhoneGoal({
-    goal: fresh.goal, appLabel: fresh.app.label, packageName: fresh.app.packageName, bridge: device,
+  let bridge: GoalBridge = device;
+  if (fresh.backend === 'adb') {
+    if (!options.adb) return result('unverified','ADB 连接已断开。');
+    bridge = adbGoalBridge(options.adb);
+  }
+  const outcome = await runPhoneGoal({
+    goal: fresh.goal, appLabel: fresh.app.label, packageName: fresh.app.packageName, bridge,
     modelPlanner: fresh.modelName ? options.modelPlanner : undefined, shareControls: !!fresh.modelName,
     signal, onProgress: options.onProgress, resumeBrowse: options.resumeBrowse, resumeVisible: options.resumeVisible,
     onBrowseCheckpoint: options.onBrowseCheckpoint,
   });
+  return fresh.backend === 'adb'
+    ? {...outcome, history:['本次选择 ADB（Shizuku）', ...outcome.history]} : outcome;
 }

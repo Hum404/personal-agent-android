@@ -9,6 +9,43 @@ class GoalNavigationSessionTest {
   private val page = GoalPage(1, "Browse", listOf(item, list))
   private fun id(view: Map<String, Any?>, i: Int): String = ((view["items"] as List<*>)[i] as Map<*, *>)["id"] as String
 
+  @Test fun boundTextCanOnlyBeAppliedToTheOneUnfilledAuthorizedFieldInTheCurrentRevision() {
+    val goal = "在标题栏填入「周末画展」"
+    val target = item.copy(label = "标题", clickable = false, role = "input")
+    fun accepted(mode: String, controls: List<GoalControl>, extras: Map<String,String> = emptyMap()): GoalOperation? {
+      val session = GoalNavigationSession(0, mode, goal)
+      val page = GoalPage(1,"Editor",controls)
+      val snapshot = session.observe(page,50)
+      val command = mapOf("op" to "setText","id" to id(snapshot,0)) + extras
+      return session.accept(page,snapshot["revision"] as String,command,51)
+    }
+    assertEquals("setText",accepted("interactive",listOf(target))?.op)
+    assertNull(accepted("navigate",listOf(target)))
+    assertNull(accepted("interactive",listOf(target),mapOf("text" to "不同的文字")))
+    assertNull(accepted("interactive",listOf(target.copy(selected=true))))
+    assertNull(accepted("interactive",listOf(target,target.copy(controlIndex=9))))
+    assertNull(accepted("interactive",listOf(target.copy(label="副标题"))))
+    assertNull(accepted("interactive",listOf(target.copy(role="button"))))
+  }
+
+  @Test fun interactiveBackRequiresAnExplicitGoalAndAnObservedTransitionFromAnAcceptedTap() {
+    val button = item.copy(role="button")
+    val heading = item.copy(label="首页",role="heading",clickable=false)
+    val from = page.copy(controls=listOf(button,heading))
+    val next = from.copy(controls=listOf(button,heading.copy(label="预览")))
+    for (goal in listOf("进入预览再返回", "进入预览")) {
+      val s = GoalNavigationSession(0,"interactive",goal)
+      val initial = s.observe(from,20)
+      val tap = s.accept(from,initial["revision"] as String,mapOf("op" to "tap","id" to id(initial,0)),22)!!
+      val unchanged = s.observe(from,550)
+      s.recordInteractiveTap(from,tap)
+      assertNull(s.accept(from,unchanged["revision"] as String,mapOf("op" to "back"),551))
+      val changed = s.observe(next,650)
+      val back = s.accept(next,changed["revision"] as String,mapOf("op" to "back"),651)
+      if (goal.contains("返回")) assertEquals("back",back?.op) else assertNull(back)
+    }
+  }
+
   @Test fun staleRevisionsAreNotReusableAndInternalMetadataIsNeverExposed() {
     val session = GoalNavigationSession(0)
     val view = session.observe(page, 250)

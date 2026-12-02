@@ -26,7 +26,9 @@ import {
   getAgent, getSkill, type AgentId, type CustomAgent, type CustomSkill, type SkillDefinition,
 } from './src/agentSkills';
 import DeviceTaskDialog from './src/DeviceTaskDialog';
-import { deviceControl, type DeviceApp } from './src/deviceControl';
+import PhoneControlSettings from './src/PhoneControlSettings';
+import type { PhoneBackend } from './src/phoneBackend';
+import { adbControl, deviceControl, type DeviceApp } from './src/deviceControl';
 import { runChatAgent, makeChatAgentModel } from './src/chatAgent';
 import { phoneTurn, type PendingPhoneTurn, type PhoneDecision } from './src/chatPhoneTurn';
 import { TurnControls } from './src/TurnControls';
@@ -48,7 +50,7 @@ import {
   loadConversations,
   loadAgentLibrary,
   updateAgentLibrary,
-  loadModelPreferences,
+  loadModelPreferences, loadPhoneBackend, savePhoneBackend,
   saveConversations,
   saveModelPreferences,
   type Conversation,
@@ -57,7 +59,7 @@ import {
   type AgentLibrary,
 } from './src/storage';
 
-type Routes = { Workbench: undefined; History: undefined; Settings: undefined };
+type Routes = { Workbench: undefined; History: undefined; Settings: undefined; PhoneControl: undefined };
 type ActionTarget = { chatId: string; messageId: string };
 type PhoneWait = { pending: PendingPhoneTurn; answer: (decision: PhoneDecision) => void };
 type LiveTurn = { chatId: string; messageId: string; controller: AbortController; wait?: PhoneWait };
@@ -98,7 +100,7 @@ function withActionStatus(chats: Conversation[], target: ActionTarget, status: A
 }
 const Stack = createNativeStackNavigator<Routes>();
 const nav = createNavigationContainerRef<Routes>();
-const titles = { Workbench: 'Ada', History: '对话记录', Settings: '模型设置' };
+const titles = { Workbench: 'Ada', History: '对话记录', Settings: '模型设置', PhoneControl: '手机操控设置' };
 const makeId = () => Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
 function replaceItem<T extends { id: string }>(items: T[], next: T): T[] {
   return items.some((item) => item.id === next.id)
@@ -152,6 +154,13 @@ function Header({
 
 function Shell({ reducedMotion }: { reducedMotion: boolean }) {
   const [menuOpen, setMenuOpen] = useState(false);
+  const [phoneBackend,setPhoneBackend] = useState<PhoneBackend>('accessibility');
+  const backendRef = useRef<PhoneBackend>('accessibility');
+  async function changeBackend(next: PhoneBackend) {
+    await savePhoneBackend(next);
+    backendRef.current = next;
+    setPhoneBackend(next);
+  }
   const [studio, setStudio] = useState<'agents' | 'skills' | null>(null);
   const [library, setLibrary] = useState<AgentLibrary>({ agents: [], skills: [] });
   const [newChatAgent, setNewChatAgent] = useState<AgentId>('ada');
@@ -174,8 +183,11 @@ function Shell({ reducedMotion }: { reducedMotion: boolean }) {
   const [, rerender] = useState(0);
   useEffect(() => {
     let live = true;
-    Promise.allSettled([loadConversations(), loadModelPreferences(), loadAgentLibrary()]).then(([history, profile, savedLibrary]) => {
+    Promise.allSettled([loadConversations(), loadModelPreferences(), loadAgentLibrary(), loadPhoneBackend()]).then(([history, profile, savedLibrary, savedBackend]) => {
       if (!live) return;
+      if (savedBackend.status === 'fulfilled') {
+        backendRef.current = savedBackend.value; setPhoneBackend(savedBackend.value);
+      }
       if (history.status === 'fulfilled') {
         historyReadable.current = true;
         chatsRef.current = history.value;
@@ -488,7 +500,7 @@ function Shell({ reducedMotion }: { reducedMotion: boolean }) {
       let selected: DeviceApp | undefined;
       setTurn(turn, (m,t) => ({...m,task:{...t,phone:{goal,appHint:app,...(checkpoint ? {checkpoint} : {})}}}));
       const id = makeId();
-      const result = await phoneTurn({goal,app,device:deviceControl,previousApp:previousPhone?.app,
+      const result = await phoneTurn({goal,app,device:deviceControl,backend:()=>backendRef.current,adb:adbControl,previousApp:previousPhone?.app,
         signal,modelName,modelPlanner:source ? makeGoalModelPlanner(source) : undefined,restoredApproval:restored,restoredVisible,previousAttemptApp,resumeBrowse:checkpoint,
         ask:pending=>askInChat(turn,pending),onStart:async scope => {
           if (!activeNow()) throw new Error('任务已停止。');
@@ -714,7 +726,8 @@ function Shell({ reducedMotion }: { reducedMotion: boolean }) {
                 actionBusy={locked.current}
                 renderTurnControls={(message) => chat && message.task ? <TurnControls task={message.task}
                   decide={decision => decidePhone(chat.id, message, decision)}
-                  settings={() => { void deviceControl?.openAccessibilitySettings().catch(() => setError('请在安卓无障碍设置中开启 Ada 服务。')); }}
+                  settings={() => { if (message.task?.pending?.kind === 'permission' && message.task.pending.backend === 'adb') {go('PhoneControl'); return;}
+                    void deviceControl?.openAccessibilitySettings().catch(() => setError('请在安卓无障碍设置中开启 Ada 服务。')); }}
                   resume={() => resumeTask(chat.id, message)} /> : null}
                 onSend={send}
                 onStop={stop}
@@ -735,6 +748,9 @@ function Shell({ reducedMotion }: { reducedMotion: boolean }) {
                 onNew={newChat}
               />
             )}
+          </Stack.Screen>
+          <Stack.Screen name="PhoneControl">
+            {() => <PhoneControlSettings backend={phoneBackend} onChange={changeBackend} />}
           </Stack.Screen>
           <Stack.Screen name="Settings">
             {() => (
@@ -777,6 +793,8 @@ function Shell({ reducedMotion }: { reducedMotion: boolean }) {
               icon={materialIcon('history')}
               onPress={() => go('History')}
             />
+            <Drawer.Item label="手机操控设置" accessibilityLabel="手机操控设置" icon={materialIcon('phonelink-setup')}
+              onPress={() => go('PhoneControl')} />
             <Drawer.Item
               label="模型设置"
               accessibilityLabel="打开模型设置"

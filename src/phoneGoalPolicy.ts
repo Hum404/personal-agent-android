@@ -5,6 +5,7 @@ export type GoalItem = {
 };
 export type GoalCommand =
   | { op: 'tap'; id: string }
+  | { op: 'setText'; id: string }
   | { op: 'scroll'; id: string; direction: 'up' | 'down' }
   | { op: 'back' };
 export type GoalDecision =
