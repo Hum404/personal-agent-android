@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { BackHandler, Keyboard, StyleSheet, View, useWindowDimensions } from 'react-native';
+import { AppState, BackHandler, Keyboard, Linking, StyleSheet, View, useWindowDimensions } from 'react-native';
 import {
   NavigationContainer,
   StackActions,
@@ -27,12 +27,17 @@ import {
 } from './src/agentSkills';
 import DeviceTaskDialog from './src/DeviceTaskDialog';
 import PhoneControlSettings from './src/PhoneControlSettings';
+import RemindersScreen from './src/RemindersScreen';
+import { handleReminderChat, type ReminderRecord, type ReminderContext } from './src/secretaryReminders';
+import { personalMemoryIntent } from './src/personalMemory';
+import { reminderBridge } from './src/reminderBridge';
 import type { PhoneBackend } from './src/phoneBackend';
 import { adbControl, deviceControl, type DeviceApp } from './src/deviceControl';
 import { runChatAgent, makeChatAgentModel } from './src/chatAgent';
 import { phoneTurn, type PendingPhoneTurn, type PhoneDecision } from './src/chatPhoneTurn';
 import { TurnControls } from './src/TurnControls';
 import { asksToContinue, asksWhyStopped, canResume, describeBlock, unfinishedTask } from './src/chatContinuation';
+import { lookupPhoneWork, unfinishedPhoneWork } from './src/unfinishedPhoneWork';
 import type { ChatTask, ChatTaskStep, ChatWorkspace, ChatPhoneAttempt } from './src/chatTaskTypes';
 import { makeGoalModelPlanner, type GoalResult } from './src/phoneGoal';
 import { resolvePhoneGoalRequest } from './src/phoneGoalIntent';
@@ -53,13 +58,14 @@ import {
   loadModelPreferences, loadPhoneBackend, savePhoneBackend,
   saveConversations,
   saveModelPreferences,
+  personalMemoryStore,
   type Conversation,
   type ActionStatus,
   type StoredMessage,
   type AgentLibrary,
 } from './src/storage';
 
-type Routes = { Workbench: undefined; History: undefined; Settings: undefined; PhoneControl: undefined };
+type Routes = { Workbench: undefined; History: undefined; Settings: undefined; PhoneControl: undefined; Reminders: undefined };
 type ActionTarget = { chatId: string; messageId: string };
 type PhoneWait = { pending: PendingPhoneTurn; answer: (decision: PhoneDecision) => void };
 type LiveTurn = { chatId: string; messageId: string; controller: AbortController; wait?: PhoneWait };
@@ -100,7 +106,7 @@ function withActionStatus(chats: Conversation[], target: ActionTarget, status: A
 }
 const Stack = createNativeStackNavigator<Routes>();
 const nav = createNavigationContainerRef<Routes>();
-const titles = { Workbench: 'Ada', History: '对话记录', Settings: '模型设置', PhoneControl: '手机操控设置' };
+const titles = { Workbench: 'Ada', History: '对话记录', Settings: '模型设置', PhoneControl: '手机操控设置', Reminders: '我的提醒' };
 const makeId = () => Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
 function replaceItem<T extends { id: string }>(items: T[], next: T): T[] {
   return items.some((item) => item.id === next.id)
@@ -173,6 +179,44 @@ function Shell({ reducedMotion }: { reducedMotion: boolean }) {
   const { subscription } = preferences;
   const config = preferences.apiPaused ? null : preferences.api;
   const [ready, setReady] = useState(false);
+  const [navReady, setNavReady] = useState(false);
+  const [reminderTarget, setReminderTarget] = useState<string | null>(null);
+  const [reminders, setReminders] = useState<ReminderRecord[] | null>(null);
+  const [reminderError,setReminderError] = useState('');
+  const reminderRead = useRef(0);
+  const refreshReminders = useCallback(async () => {
+    const read = ++reminderRead.current;
+    if (!reminderBridge) { setReminderError('提醒需要在安卓上的 Ada 中使用。'); return; }
+    try {
+      const rows = await reminderBridge.list();
+      if (read === reminderRead.current) { setReminders(rows); setReminderError(''); }
+    } catch {
+      if (read === reminderRead.current) { setReminders(null); setReminderError('暂时无法读取本机提醒。'); }
+    }
+  },[]);
+  useEffect(() => {
+    void refreshReminders();
+    const state = AppState.addEventListener('change', value => { if (value === 'active') void refreshReminders(); });
+    return () => { state.remove(); reminderRead.current++; };
+  },[refreshReminders]);
+  const nextReminder = reminders?.filter(r => r.status === 'scheduled').sort((a,b) => a.dueAt-b.dueAt)[0];
+  useEffect(() => {
+    if (!nextReminder) return;
+    // While the app is open, pick up Android's delivery or a delayed alarm.
+    const timer = setTimeout(() => { if (AppState.currentState === 'active') void refreshReminders(); },
+      Math.min(2_147_000_000,Math.max(15_000,nextReminder.dueAt-Date.now()+1500)));
+    return () => clearTimeout(timer);
+  },[nextReminder,refreshReminders]);
+  useEffect(() => {
+    let live = true, received = false;
+    function handle(url: string | null) {
+      const id = url?.match(/^ada:\/\/reminders\/([a-zA-Z0-9_-]{1,128})$/)?.[1];
+      if (live && id) setReminderTarget(id);
+    }
+    const links = Linking.addEventListener('url', ({url}) => { received = true; handle(url); });
+    void Linking.getInitialURL().then(url => { if (!received) handle(url); }).catch(()=>{});
+    return () => { live = false; links.remove(); };
+  },[]);
   const [active, setActive] = useState<string | null>(null);
   const activeRef = useRef<string | null>(null);
   const historyReadable = useRef(false);
@@ -243,6 +287,12 @@ function Shell({ reducedMotion }: { reducedMotion: boolean }) {
     selectChat(id);
     go('Workbench');
   }
+  useEffect(() => {
+    if (!ready || !navReady || !reminderTarget) return;
+    if (chatsRef.current.some(c=>c.id===reminderTarget)) openChat(reminderTarget);
+    else go('Reminders');
+    setReminderTarget(null);
+  },[ready,navReady,reminderTarget]);
   useEffect(() => {
     const listener = BackHandler.addEventListener('hardwareBackPress', () => {
       if (reviewRef.current || studio) return false;
@@ -378,7 +428,7 @@ function Shell({ reducedMotion }: { reducedMotion: boolean }) {
     void send('继续', message.id);
   }
 
-  async function send(value: string, resumeId?: string) {
+  async function send(value: string, resumeId?: string): Promise<void> {
     const prompt = value.trim();
     if (!ready || !prompt) return;
     let c = chatsRef.current.find(v => v.id === activeRef.current);
@@ -408,6 +458,34 @@ function Shell({ reducedMotion }: { reducedMotion: boolean }) {
       }
     }
     const lastReply = c?.messages.slice().reverse().find(m => m.role === 'assistant');
+    if (!resumeId && !skill && !currentTurn && !pendingRow) {
+      const lookup = lookupPhoneWork(prompt,unfinishedPhoneWork(chatsRef.current),!c,lastReply?.workChoices);
+      if (lookup) {
+        const options = lookup.jobs.slice(0,9);
+        if (lookup.kind === 'resume' && options.length === 1) {
+          const original = options[0];
+          openChat(original.chatId);
+          if (requests.current.has(original.chatId) || chatsRef.current.find(chat=>chat.id===original.chatId)?.messages
+              .some(m=>m.task?.status==='awaiting' && m.task.pending)) {
+            setError('原对话中还有一项操作正在进行，已回到那段对话。');
+            return;
+          }
+          return send(prompt,original.messageId);
+        }
+        const text = !lookup.jobs.length ? '没有找到符合条件、尚待续办的手机任务。' : [
+          lookup.kind === 'list' ? '这些手机任务还没办完。' : '你想继续哪一件？',
+          ...options.map((job,index)=>(index+1)+'．'+job.goal),
+          '回复序号就可以接着办。',
+        ].join('\n');
+        const answer: StoredMessage = {id:makeId(),role:'assistant',text,
+          workChoices:options.map(({chatId,messageId})=>({chatId,messageId}))};
+        const next: Conversation = {...c,id,title:c?.title || prompt.slice(0,34),updatedAt:Date.now(),
+          messages:[...(c?.messages || []),{id:makeId(),role:'user',text:prompt},answer]};
+        mutate(old=>[next,...old.filter(v=>v.id!==id)]);
+        selectChat(id);
+        return;
+      }
+    }
     const continuing = !!resumeId || asksToContinue(prompt);
     if (currentTurn && continuing) {
       const task = c?.messages.find(m => m.id === currentTurn.messageId)?.task;
@@ -524,8 +602,17 @@ function Shell({ reducedMotion }: { reducedMotion: boolean }) {
       return result;
     }
     try {
-      let reply: AgentReply & { awaitingInput?: boolean };
-      if (selectedSkill) {
+      let reply: AgentReply & { awaitingInput?: boolean; reminder?: ReminderContext };
+      const chatModel = source ? makeChatAgentModel(source) : undefined;
+      const priorMessages = c.messages.slice(0,rowIndex);
+      const reminderReply = !selectedSkill && !resumed && !priorPhone && !retry && !personalMemoryIntent(prompt)
+        ? await handleReminderChat({text:prompt, chatId:c.id, requestId:turn.messageId, bridge:reminderBridge, signal,
+            previous:priorMessages.slice(0,-1).at(-1)?.reminder, model:chatModel})
+        : null;
+      if (reminderReply) {
+        reply = reminderReply;
+        void refreshReminders();
+      } else if (selectedSkill) {
         const local = planInChat(messages,undefined,context);
         reply = local ?? (subscription
           ? await planSubscriptionReply(messages,subscription.model,chatGpt.forAccount(subscription.accountId),signal,context)
@@ -542,8 +629,8 @@ function Shell({ reducedMotion }: { reducedMotion: boolean }) {
         if (!activeNow()) return;
         const detectedPhone = resumed ? null : retry ? {app:retry.app?.packageName || retry.appHint,goal:retry.goal} :
           await resolvePhoneGoalRequest(prompt,deviceControl?.getApps.bind(deviceControl));
-        reply = await runChatAgent({messages,notes:c.workspace?.checklist ?? [],
-          model:source ? makeChatAgentModel(source) : undefined,signal,context,detectedPhone,
+        reply = await runChatAgent({messages,notes:c.workspace?.checklist ?? [],memory:personalMemoryStore,
+          model:chatModel,signal,context,detectedPhone,
           lastPhone:previousPhone,
           resumeAfterPhone:resumedResult ?? priorPhone,phone:(app,goal)=>phone(app,goal),
           onStep:step=>applyStep(turn,step),
@@ -556,6 +643,7 @@ function Shell({ reducedMotion }: { reducedMotion: boolean }) {
         const failed = t.phone?.outcome === 'failed' || t.steps.some(step => step.status === 'failed');
         const status = reply.awaitingInput ? 'awaiting' : t.phone?.outcome === 'stopped' ? 'stopped' : failed ? 'failed' : 'completed';
         return {...m,text:reply.text,task:{...t,pending:undefined,status},
+          ...(reply.reminder ? {reminder:reply.reminder} : {}),
           ...(reply.action ? {action:reply.action,actionStatus:'pending'} : {})};
       });
     } catch (err) {
@@ -686,7 +774,7 @@ function Shell({ reducedMotion }: { reducedMotion: boolean }) {
   const sorted = [...chats].sort((a, b) => b.updatedAt - a.updatedAt);
   return (
     <>
-      <NavigationContainer ref={nav} theme={navigationTheme} documentTitle={{ enabled: false }}>
+      <NavigationContainer ref={nav} onReady={()=>setNavReady(true)} theme={navigationTheme} documentTitle={{ enabled: false }}>
         <Stack.Navigator
           initialRouteName="Workbench"
           screenOptions={({ route }) => ({
@@ -722,6 +810,8 @@ function Shell({ reducedMotion }: { reducedMotion: boolean }) {
                 }
                 ready={ready}
                 newVersion={newVersion}
+                nextReminder={reminderError ? undefined : nextReminder}
+                onOpenReminders={()=>{void refreshReminders(); go('Reminders');}}
                 working={!!active && requests.current.has(active)}
                 actionBusy={locked.current}
                 renderTurnControls={(message) => chat && message.task ? <TurnControls task={message.task}
@@ -751,6 +841,10 @@ function Shell({ reducedMotion }: { reducedMotion: boolean }) {
           </Stack.Screen>
           <Stack.Screen name="PhoneControl">
             {() => <PhoneControlSettings backend={phoneBackend} onChange={changeBackend} />}
+          </Stack.Screen>
+          <Stack.Screen name="Reminders">
+            {()=><RemindersScreen records={reminders} error={reminderError} retry={()=>void refreshReminders()}
+              chatExists={id=>chats.some(c=>c.id===id)} onOpenChat={openChat}/>}
           </Stack.Screen>
           <Stack.Screen name="Settings">
             {() => (
@@ -793,6 +887,8 @@ function Shell({ reducedMotion }: { reducedMotion: boolean }) {
               icon={materialIcon('history')}
               onPress={() => go('History')}
             />
+            <Drawer.Item label="我的提醒" accessibilityLabel="我的提醒" icon={materialIcon('notifications-none')}
+              onPress={()=>{void refreshReminders(); go('Reminders');}} />
             <Drawer.Item label="手机操控设置" accessibilityLabel="手机操控设置" icon={materialIcon('phonelink-setup')}
               onPress={() => go('PhoneControl')} />
             <Drawer.Item

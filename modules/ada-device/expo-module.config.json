@@ -1,6 +1,6 @@
 {
   "platforms": ["android"],
   "android": {
-    "modules": ["expo.modules.adadevice.AdaDeviceModule", "expo.modules.adadevice.AdaAdbModule"]
+    "modules": ["expo.modules.adadevice.AdaDeviceModule", "expo.modules.adadevice.AdaAdbModule", "expo.modules.adadevice.AdaRemindersModule"]
   }
 }

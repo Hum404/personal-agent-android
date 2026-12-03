@@ -6,6 +6,7 @@ import { Platform } from 'react-native';
 import { isChatDraft, restoreConversation, type Conversation } from './chatTaskTypes';
 import { isCustomAgent, isCustomSkill, type CustomAgent, type CustomSkill } from './agentSkills';
 import { localPreferences, readModelPreferences, type ModelPreferences } from './modelPreferences';
+import { validPersonalMemory, type PersonalMemoryStore, type PersonalPreference } from './personalMemory';
 
 export type { ActionStatus, StoredMessage, Conversation } from './chatTaskTypes';
 
@@ -31,6 +32,29 @@ function storageQueue() {
 const queueConversation = storageQueue();
 const queueModel = storageQueue();
 const queueLibrary = storageQueue();
+const queueMemory = storageQueue();
+const personalMemoryKey = 'ada.personal-preferences.v1';
+
+async function readPersonalMemory(): Promise<PersonalPreference[]> {
+  const serialized = await AsyncStorage.getItem(personalMemoryKey);
+  if (serialized === null) return [];
+  let value: unknown;
+  try { value = JSON.parse(serialized); } catch { throw new Error('本机长期偏好暂时无法读取。'); }
+  if (!validPersonalMemory(value)) throw new Error('本机长期偏好暂时无法读取。');
+  return value;
+}
+
+export const personalMemoryStore: PersonalMemoryStore = {
+  read: () => queueMemory(readPersonalMemory),
+  update: change => queueMemory(async () => {
+    const current = await readPersonalMemory();
+    const next = change(current);
+    if (next === current) return;
+    if (!validPersonalMemory(next)) throw new Error('偏好内容无效，未能保存。');
+    if (next.length) await AsyncStorage.setItem(personalMemoryKey,JSON.stringify(next));
+    else await AsyncStorage.removeItem(personalMemoryKey);
+  }),
+};
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);

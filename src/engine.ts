@@ -242,7 +242,7 @@ function cleanQuery(query: string): string {
 const commonPrefix = /^(?:(?:请你?|帮我|给我|替我|我(?:想要?|要))\s*)+/;
 const calendarPrefix = /^(?:(?:创建|新建|添加|安排|设置|预约|记录|提醒我|记一下|把|在)\s*)+(?:(?:一个|一项|一条|一下)\s*)?(?:(?:日历事件|日历日程|日程|日历|提醒|待办|事件|会议)(?=\s|[，,：:]|$))?[\s，,：:]*/;
 const calendarCommand = /^(?:(?:创建|新建|添加|安排|设置|预约|记录)(?:一个|一项|一条|一下)?(?:日历事件|日历|日程|提醒|待办|会议|事件)|安排(?!了|的|是什么)|提醒我|在日历(?:里|中)?(?:创建|新建|安排|添加|记录)|(?:日历|日程)(?:事件)?(?:[：:\s]|$))/;
-const datePattern = /(?:(\d{4})[-年/])?(\d{1,2})[-月/](\d{1,2})[日号]?|今天|明天|后天|(?:下周|下星期|本周|这周|周|星期)[一二三四五六日天]/;
+export const datePattern = /(?:(\d{4})[-年/])?(\d{1,2})[-月/](\d{1,2})[日号]?|今天|明天|后天|(?:下周|下星期|本周|这周|周|星期)[一二三四五六日天]/;
 const numberPattern = '[零〇一二两三四五六七八九十\\d]{1,3}';
 const timePattern = new RegExp('(凌晨|早上|上午|中午|下午|傍晚|晚上)?\\s*(' + numberPattern + ')(?:[：:](\\d{2})|[点时](?:钟)?(?:(半)|(' + numberPattern + ')(?:分)?)?)');
 
@@ -263,7 +263,7 @@ function isCalendarRequest(command: string): boolean {
   return calendarCommand.test(withoutTime) || /(?:添加到日历|加入日历)$/.test(command);
 }
 
-function numberValue(input: string): number {
+export function numberValue(input: string): number {
   if (/^\d+$/.test(input)) return Number(input);
   const digits = '零一二三四五六七八九';
   const normalized = input.replace(/两/g, '二').replace(/〇/g, '零');
@@ -273,7 +273,7 @@ function numberValue(input: string): number {
     (normalized.slice(position + 1) ? digits.indexOf(normalized.slice(position + 1)) : 0);
 }
 
-function localDate(match: RegExpMatchArray, now: Date): Date | null {
+export function localDate(match: RegExpMatchArray, now: Date): Date | null {
   const result = new Date(now);
   if (match[2]) {
     const month = Number(match[2]) - 1;

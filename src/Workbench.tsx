@@ -24,6 +24,8 @@ import {
 import { describeAction } from './actions';
 import { getAgent, type AgentId, type AgentProfile, type SkillDefinition } from './agentSkills';
 import { Arrival, RoleFadeThrough, SkillSlot, ThinkingDots, useReducedMotion } from './motion';
+import type { ReminderRecord } from './secretaryReminders';
+import { reminderDate } from './RemindersScreen';
 import type { AgentAction } from './engine';
 import type { ActionStatus, Conversation, StoredMessage } from './storage';
 import type { ChatDraft } from './chatTaskTypes';
@@ -65,6 +67,8 @@ type Props = {
   actionBusy: ReadonlySet<string>;
   newVersion: number;
   ready: boolean;
+  nextReminder?: ReminderRecord;
+  onOpenReminders: () => void;
   onSend: (text: string) => void;
   onStop: () => void;
   onConfirm: (message: StoredMessage) => void;
@@ -382,6 +386,17 @@ export default function Workbench(p: Props) {
                 lineHeight: compact ? 40 : 44 }]}>{persona.headline}</Text>
             </View>
           </RoleFadeThrough>
+          {p.nextReminder && <TouchableRipple accessibilityRole="button" onPress={p.onOpenReminders}
+            accessibilityLabel={'查看我的提醒，' + p.nextReminder.title} style={s.upcoming}>
+            <View style={s.upcomingRow}>
+              <MaterialIcons name="notifications-none" size={22} color={c.blue} accessible={false}/>
+              <View style={{flex:1,gap:2}}>
+                <Text variant="labelMedium" style={s.status}>{reminderDate(p.nextReminder.dueAt)} 提醒</Text>
+                <Text variant="titleMedium" numberOfLines={2}>{p.nextReminder.title}</Text>
+              </View>
+              <MaterialIcons name="chevron-right" size={20} color={c.muted} accessible={false}/>
+            </View>
+          </TouchableRipple>}
         </ScrollView>
       )}
       <View style={s.composeArea}>
@@ -516,6 +531,8 @@ const s = StyleSheet.create({
     paddingHorizontal: 22,
   },
   welcomeBody: { alignItems: 'center', gap: 17 },
+  upcoming:{alignSelf:'center',width:'100%',maxWidth:390,borderRadius:18,marginTop:28,backgroundColor:c.white,overflow:'hidden'},
+  upcomingRow:{flexDirection:'row',alignItems:'center',gap:12,paddingVertical:12,paddingHorizontal:16},
   welcomeMark: { width: 54, height: 54, borderRadius: 20, alignItems: 'center', justifyContent: 'center' },
   headline: { textAlign: 'center', color: c.ink, fontWeight: '400', letterSpacing: -0.6 },
   activity: { alignItems: 'flex-start' },

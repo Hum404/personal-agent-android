@@ -2,6 +2,8 @@ import { isAgentAction, type AgentAction } from './engine.ts';
 import type { AgentId } from './agentSkills.ts';
 import { restoreBrowseCheckpoint, type BrowseCheckpoint } from './browsePhoneGoal.ts';
 import type { ChatPhonePreparation } from './chatPhone.ts';
+import { restoreReminderContext, type ReminderContext } from './secretaryReminders.ts';
+import type { WorkReference } from './unfinishedPhoneWork.ts';
 
 export type ChatAppRef = { label: string; packageName: string };
 export type ChatDraft = { title: string; body: string; revision: number };
@@ -47,6 +49,8 @@ export type StoredMessage = {
   agentId?: AgentId;
   agentName?: string;
   skillName?: string;
+  reminder?: ReminderContext;
+  workChoices?: WorkReference[];
   task?: ChatTask;
 };
 
@@ -207,6 +211,12 @@ function readMessage(value: unknown): StoredMessage | null {
   if (typeof value.agentName === 'string') message.agentName = value.agentName;
   if (typeof value.skillName === 'string') message.skillName = value.skillName;
   if (value.role === 'assistant') {
+    const reminder = restoreReminderContext(value.reminder);
+    if (reminder) message.reminder = reminder;
+    if (Array.isArray(value.workChoices) && value.workChoices.length <= 9 && value.workChoices.every(
+      ref=>isRecord(ref) && shortText(ref.chatId,128) && shortText(ref.messageId,128))) {
+      message.workChoices = value.workChoices.map(ref=>({chatId:ref.chatId,messageId:ref.messageId}));
+    }
     const task = restoreChatTask(value.task);
     if (task) message.task = task;
   }
